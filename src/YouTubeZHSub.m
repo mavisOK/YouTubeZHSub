@@ -13,6 +13,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <os/lock.h>
 
 #pragma mark - Configuration
 
@@ -449,10 +450,44 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
 
 static BOOL gYZHCaptionViewFound = NO;
 static NSString *gYZHLastDetectedCaption = nil;
+static NSString *gYZHCaptionSource = @"无";
+static NSString *gYZHTranslationStatus = @"空闲";
 
 static void YZHSetDiagnostics(BOOL found, NSString * _Nullable text) {
     gYZHCaptionViewFound = found;
-    gYZHLastDetectedCaption = [text copy];
+    if (text.length > 0) gYZHLastDetectedCaption = [text copy];
+}
+
+static os_unfair_lock gYZHSegmentLock = OS_UNFAIR_LOCK_INIT;
+static NSString *gYZHSegmentCaption = nil;
+static CFTimeInterval gYZHSegmentCaptionTime = 0;
+
+static void YZHRecordSegmentCaption(NSString *copied) {
+    if (copied.length == 0) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    os_unfair_lock_lock(&gYZHSegmentLock);
+    if (gYZHSegmentCaption.length > 0 && (now - gYZHSegmentCaptionTime) <= 0.35) {
+        if ([gYZHSegmentCaption containsString:copied]) {
+            // Keep the existing combined line.
+        } else if ([copied containsString:gYZHSegmentCaption]) {
+            gYZHSegmentCaption = copied;
+        } else {
+            gYZHSegmentCaption = [[NSString stringWithFormat:@"%@ %@", gYZHSegmentCaption, copied] copy];
+        }
+    } else {
+        gYZHSegmentCaption = copied;
+    }
+    gYZHSegmentCaptionTime = now;
+    os_unfair_lock_unlock(&gYZHSegmentLock);
+}
+
+static NSString *YZHFreshSegmentCaption(void) {
+    os_unfair_lock_lock(&gYZHSegmentLock);
+    NSString *text = gYZHSegmentCaption;
+    CFTimeInterval age = CACurrentMediaTime() - gYZHSegmentCaptionTime;
+    os_unfair_lock_unlock(&gYZHSegmentLock);
+    if (text.length == 0 || age > 6.0) return nil;
+    return text;
 }
 
 #pragma mark - Safe Text Extraction
@@ -486,6 +521,21 @@ static NSString *YZHSafeCallObjectGetter(id obj, SEL sel) {
     }
 }
 
+static void YZHCollectSafeTextInLayer(CALayer *layer, NSMutableArray<NSString *> *parts, NSInteger depth) {
+    if (!layer || depth > 8 || layer.hidden) return;
+    @try {
+        if ([layer isKindOfClass:[CATextLayer class]]) {
+            NSString *layerText = YZHStringFromUnknownTextValue([(CATextLayer *)layer string]);
+            if (layerText.length > 0) [parts addObject:layerText];
+        }
+        for (CALayer *sublayer in layer.sublayers) {
+            YZHCollectSafeTextInLayer(sublayer, parts, depth + 1);
+        }
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
 static void YZHCollectSafeTextInView(UIView *view, NSMutableArray<NSString *> *parts) {
     if (!view || view.tag == kYZHOverlayTag) return;
     @try {
@@ -515,13 +565,7 @@ static void YZHCollectSafeTextInView(UIView *view, NSMutableArray<NSString *> *p
             }
         }
 
-        NSArray<CALayer *> *sublayers = view.layer.sublayers;
-        for (CALayer *sublayer in sublayers) {
-            if (![sublayer isKindOfClass:[CATextLayer class]] || sublayer.hidden) continue;
-            id str = [(CATextLayer *)sublayer string];
-            NSString *layerText = YZHStringFromUnknownTextValue(str);
-            if (layerText.length > 0) [parts addObject:layerText];
-        }
+        YZHCollectSafeTextInLayer(view.layer, parts, 0);
 
         for (UIView *sub in view.subviews) {
             YZHCollectSafeTextInView(sub, parts);
@@ -545,6 +589,12 @@ static void YZHCollectCaptionViews(UIView *view, NSMutableArray<UIView *> *out);
 static void YZHPresentSubtitleLookup(YZHSubtitlePillView *pill);
 
 #pragma mark - Native-Styled Subtitle Pill Overlay
+
+static const NSInteger kYZHPassthroughTag = 0x595A4850; // 'YZHP'
+
+@interface YZHPassthroughOverlayView : UIView
+@property (nonatomic, weak) YZHSubtitlePillView *pillView;
+@end
 
 @interface YZHSubtitlePillView : UIView
 @property (nonatomic, strong) UILabel *zhLabel;
@@ -653,6 +703,23 @@ static void YZHPresentSubtitleLookup(YZHSubtitlePillView *pill);
 
 @end
 
+@implementation YZHPassthroughOverlayView
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    YZHSubtitlePillView *pill = self.pillView;
+    if (!pill || pill.hidden || pill.alpha < 0.01 || !pill.userInteractionEnabled) {
+        return nil;
+    }
+    CGPoint pillPoint = [self convertPoint:point toView:pill];
+    if (![pill pointInside:pillPoint withEvent:event]) {
+        return nil;
+    }
+    UIView *hit = [pill hitTest:pillPoint withEvent:event];
+    return hit ?: pill;
+}
+
+@end
+
 #pragma mark - Caption Overlay Coordinator
 
 static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
@@ -731,34 +798,67 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
     }
 }
 
+- (BOOL)hostIsPresentable:(UIView *)host {
+    if (!host || host.hidden || !host.window) return NO;
+    if (host.bounds.size.height < 120.0) return NO;
+    return YES;
+}
+
+- (nullable YZHPassthroughOverlayView *)passthroughOverlayInWindow:(UIWindow *)window {
+    if (!window) return nil;
+    UIView *existing = [window viewWithTag:kYZHPassthroughTag];
+    YZHPassthroughOverlayView *overlay = nil;
+    if ([existing isKindOfClass:[YZHPassthroughOverlayView class]]) {
+        overlay = (YZHPassthroughOverlayView *)existing;
+    } else {
+        overlay = [[YZHPassthroughOverlayView alloc] initWithFrame:window.bounds];
+        overlay.tag = kYZHPassthroughTag;
+        overlay.backgroundColor = [UIColor clearColor];
+        overlay.opaque = NO;
+        overlay.userInteractionEnabled = YES;
+        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [window addSubview:overlay];
+    }
+    overlay.frame = window.bounds;
+    [window bringSubviewToFront:overlay];
+    return overlay;
+}
+
 - (void)layoutPill:(YZHSubtitlePillView *)pill inHost:(UIView *)host {
-    if (!pill || !host) return;
-    CGFloat maxW = MAX(80.0, host.bounds.size.width * 0.90);
+    if (!pill || !host || !host.window) return;
+    UIView *overlay = pill.superview ?: host.window;
+    CGRect videoRect = [host convertRect:host.bounds toView:overlay];
+    CGFloat maxW = MAX(80.0, videoRect.size.width * 0.90);
     CGSize fit = [pill preferredSizeForMaxWidth:maxW];
-    CGFloat x = (host.bounds.size.width - fit.width) / 2.0;
-    CGFloat y = host.bounds.size.height - fit.height - 18.0;
-    if (y < 8.0) y = 8.0;
+    CGFloat x = CGRectGetMinX(videoRect) + (videoRect.size.width - fit.width) / 2.0;
+    CGFloat y = CGRectGetMaxY(videoRect) - fit.height - 18.0;
+    if (y < CGRectGetMinY(videoRect) + 8.0) y = CGRectGetMinY(videoRect) + 8.0;
     pill.frame = CGRectMake(x, y, fit.width, fit.height);
 }
 
 - (void)ensureOverlayAttached {
     UIView *host = [self targetHostView];
-    if (!host) return;
+    if (![self hostIsPresentable:host]) {
+        _pillView.hidden = YES;
+        return;
+    }
     @try {
-        YZHSubtitlePillView *pill = _pillView;
-        if (!pill || pill.superview != host) {
-            UIView *existing = [host viewWithTag:kYZHOverlayTag];
+        YZHPassthroughOverlayView *overlay = [self passthroughOverlayInWindow:host.window];
+        if (!overlay) return;
+        YZHSubtitlePillView *pill = overlay.pillView;
+        if (!pill || pill.superview != overlay) {
+            UIView *existing = [overlay viewWithTag:kYZHOverlayTag];
             if ([existing isKindOfClass:[YZHSubtitlePillView class]]) {
                 pill = (YZHSubtitlePillView *)existing;
             } else {
                 pill = [[YZHSubtitlePillView alloc] initWithFrame:CGRectZero];
-                host.userInteractionEnabled = YES;
-                [host addSubview:pill];
+                [overlay addSubview:pill];
             }
-            _pillView = pill;
+            overlay.pillView = pill;
         }
+        _pillView = pill;
         [self layoutPill:pill inHost:host];
-        [host bringSubviewToFront:pill];
+        [overlay bringSubviewToFront:pill];
     } @catch (__unused NSException *e) {
         return;
     }
@@ -768,8 +868,9 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
     UIView *cv = [self targetCaptionView];
     if (!cv) return;
     @try {
+        cv.alpha = hidden ? 0.0 : 1.0;
         for (UIView *sub in cv.subviews) {
-            if (sub.tag == kYZHOverlayTag) continue;
+            if (sub.tag == kYZHOverlayTag || sub.tag == kYZHPassthroughTag) continue;
             sub.alpha = hidden ? 0.0 : 1.0;
         }
     } @catch (__unused NSException *e) {
@@ -781,8 +882,10 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
     @try {
         UIView *cv = [self targetCaptionView];
         UIView *host = [self targetHostView];
-        if (!cv || !host || !host.window || cv.hidden) {
+        if (!cv || ![self hostIsPresentable:host]) {
             YZHSetDiagnostics(NO, gYZHLastDetectedCaption);
+            _pillView.hidden = YES;
+            [self setNativeCaptionHidden:NO];
             return;
         }
 
@@ -791,11 +894,23 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
 
         if (![YZHConfig shared].enabled) {
             _pillView.hidden = YES;
+            gYZHTranslationStatus = @"已暂停";
             [self setNativeCaptionHidden:NO];
             return;
         }
 
-        NSString *detected = YZHExtractVisibleTextFromView(cv);
+        NSString *segmentText = YZHFreshSegmentCaption();
+        NSString *uiText = YZHExtractVisibleTextFromView(cv);
+        NSString *detected = nil;
+        if (segmentText.length > 0) {
+            detected = YZHNormalizeText(segmentText);
+            gYZHCaptionSource = @"MLCaptionSegment";
+        } else if (uiText.length > 0) {
+            detected = uiText;
+            gYZHCaptionSource = @"UIKit";
+        } else {
+            gYZHCaptionSource = @"无";
+        }
         if (detected.length > 0) {
             YZHSetDiagnostics(YES, detected);
         }
@@ -803,6 +918,7 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
         if (detected.length == 0 || YZHIsPredominantlyChinese(detected)) {
             _activeEnglish = nil;
             _pillView.hidden = YES;
+            gYZHTranslationStatus = detected.length == 0 ? @"等待字幕" : @"已是中文";
             [self setNativeCaptionHidden:NO];
             return;
         }
@@ -817,10 +933,14 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
         if (cached.length > 0) {
             [_pillView updateWithChinese:cached english:detected];
             [self layoutPill:_pillView inHost:host];
-            [self setNativeCaptionHidden:YES];
+            if (!_pillView.hidden) {
+                gYZHTranslationStatus = @"已显示";
+                [self setNativeCaptionHidden:YES];
+            }
             return;
         }
 
+        gYZHTranslationStatus = @"翻译中";
         __weak typeof(self) weakSelf = self;
         NSString *requested = [detected copy];
         [[YZHTranslator shared] translateText:requested completion:^(NSString * _Nullable translated) {
@@ -828,12 +948,17 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
             if (!strongSelf || ![strongSelf.activeEnglish isEqualToString:requested]) return;
             if (![YZHConfig shared].enabled) return;
             UIView *curHost = [strongSelf targetHostView];
-            if (!curHost) return;
+            if (![strongSelf hostIsPresentable:curHost]) return;
             if (translated.length > 0) {
                 [strongSelf ensureOverlayAttached];
                 [strongSelf.pillView updateWithChinese:translated english:requested];
                 [strongSelf layoutPill:strongSelf.pillView inHost:curHost];
-                [strongSelf setNativeCaptionHidden:YES];
+                if (!strongSelf.pillView.hidden) {
+                    gYZHTranslationStatus = @"已显示";
+                    [strongSelf setNativeCaptionHidden:YES];
+                }
+            } else {
+                gYZHTranslationStatus = @"翻译失败";
             }
         }];
     } @catch (__unused NSException *e) {
@@ -1294,13 +1419,15 @@ static void YZHShowSettingsMenu(void) {
     if (!top || [top isKindOfClass:[UIAlertController class]]) return;
 
     YZHConfig *cfg = [YZHConfig shared];
-    NSString *status = [NSString stringWithFormat:@"状态：%@ | 模式：%@ | 引擎：%@ | 字号：%.0fpt\n诊断状态：字幕视图 %@ | 最近字幕：%@",
+    NSString *status = [NSString stringWithFormat:@"状态：%@ | 模式：%@ | 引擎：%@ | 字号：%.0fpt\n诊断状态：字幕视图 %@ | 来源 %@ | 最近字幕：%@ | 翻译：%@",
                         cfg.enabled ? @"已开启" : @"已暂停",
                         cfg.displayMode == 0 ? @"中英双语" : @"纯中文",
                         cfg.engine == 0 ? @"Google 免费翻译" : [NSString stringWithFormat:@"AI (%@)", cfg.llmModel],
                         cfg.fontSize,
                         gYZHCaptionViewFound ? @"已找到" : @"未找到",
-                        YZHTruncate(gYZHLastDetectedCaption, 42)];
+                        gYZHCaptionSource ?: @"无",
+                        YZHTruncate(gYZHLastDetectedCaption, 36),
+                        gYZHTranslationStatus ?: @"空闲"];
 
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"YouTube 中文字幕设置"
                                                                 message:status
@@ -1442,6 +1569,25 @@ static BOOL YZHSwizzleInstanceMethod(Class cls, SEL origSel, IMP newImp, IMP *ou
     return YES;
 }
 
+typedef NSString *(*YZHSegmentTextIMP)(id, SEL);
+static YZHSegmentTextIMP gOrigMLCaptionSegmentTextIMP = NULL;
+static __thread BOOL gYZHInSegmentText = NO;
+
+static NSString *YZH_MLCaptionSegment_text(id self, SEL _cmd) {
+    NSString *orig = gOrigMLCaptionSegmentTextIMP ? gOrigMLCaptionSegmentTextIMP(self, _cmd) : nil;
+    if (gYZHInSegmentText) return orig;
+    gYZHInSegmentText = YES;
+    NSString *copied = [orig isKindOfClass:[NSString class]] ? [orig copy] : nil;
+    gYZHInSegmentText = NO;
+    if (copied.length > 0) {
+        NSString *norm = YZHNormalizeText(copied);
+        if (norm.length > 0) {
+            YZHRecordSegmentCaption(norm);
+        }
+    }
+    return orig;
+}
+
 typedef void (*YZHViewDidLayoutIMP)(id, SEL);
 static YZHViewDidLayoutIMP gOrigFormat3CaptionVCLayoutIMP = NULL;
 static YZHViewDidLayoutIMP gOrigCaptionVCLayoutIMP = NULL;
@@ -1481,6 +1627,18 @@ static void YZH_CaptionVC_viewDidLayoutSubviews(id self, SEL _cmd) {
 static void YZHInstallHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        Class segmentCls = NSClassFromString(@"MLCaptionSegment");
+        if (segmentCls) {
+            Method textMethod = class_getInstanceMethod(segmentCls, @selector(text));
+            const char *types = textMethod ? method_getTypeEncoding(textMethod) : NULL;
+            if (textMethod && method_getNumberOfArguments(textMethod) == 2 && types && types[0] == '@') {
+                YZHSwizzleInstanceMethod(segmentCls,
+                                         @selector(text),
+                                         (IMP)YZH_MLCaptionSegment_text,
+                                         (IMP *)&gOrigMLCaptionSegmentTextIMP);
+            }
+        }
+
         Class format3Cls = NSClassFromString(@"YTFormat3CaptionViewController");
         if (format3Cls) {
             YZHSwizzleInstanceMethod(format3Cls,
