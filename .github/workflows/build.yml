@@ -1,0 +1,83 @@
+name: Build YouTubeZHSub (.dylib & YouTube-ZHSub.ipa)
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Base YouTube .ipa URL (defaults to YTKACE 1.3.1 YouTube 21.51.1)"
+        required: false
+        default: "https://github.com/itzzace/ytkace/releases/download/v1.3.1/YTKACE_1.3.1_YouTube_21.51.1.ipa"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile YouTubeZHSub.dylib (arm64 iOS 15+)
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "Using iOS SDK: $SDK_PATH"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -isysroot "$SDK_PATH" \
+            -shared \
+            -fobjc-arc \
+            -fvisibility=hidden \
+            -O2 \
+            -Wall -Wextra -Wno-unused-parameter -Wno-undeclared-selector \
+            -framework Foundation \
+            -framework UIKit \
+            -framework QuartzCore \
+            -install_name @rpath/YouTubeZHSub.dylib \
+            -o YouTubeZHSub.dylib \
+            src/YouTubeZHSub.m
+
+          install_name_tool -id @rpath/YouTubeZHSub.dylib YouTubeZHSub.dylib
+          file YouTubeZHSub.dylib
+          otool -L YouTubeZHSub.dylib
+
+      - name: Upload YouTubeZHSub.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeZHSub-dylib
+          path: YouTubeZHSub.dylib
+          retention-days: 30
+
+      - name: Inject YouTubeZHSub.dylib into YouTube IPA
+        env:
+          IPA_URL: ${{ github.event.inputs.ipa_url || 'https://github.com/itzzace/ytkace/releases/download/v1.3.1/YTKACE_1.3.1_YouTube_21.51.1.ipa' }}
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          echo "Downloading base IPA from: $IPA_URL"
+          curl -fL "$IPA_URL" -o YouTube-raw.ipa
+          cyan -i YouTube-raw.ipa -o YouTube-ZHSub.ipa -f YouTubeZHSub.dylib -u -w -g
+          ls -lh YouTube-ZHSub.ipa
+
+      - name: Upload injected YouTube-ZHSub.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTube-ZHSub-ipa
+          path: YouTube-ZHSub.ipa
+          retention-days: 14
+
+      - name: Publish GitHub Release with direct downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.0-latest"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          git push --delete origin "$TAG" 2>/dev/null || true
+          gh release create "$TAG" \
+            YouTube-ZHSub.ipa \
+            YouTubeZHSub.dylib \
+            --title "YouTubeZHSub Latest Build (YouTube 21.51.1 + YTKACE)" \
+            --notes "自动云端编译的 iPad/iOS YouTube 实时中英双语字幕插件（YouTubeZHSub.dylib）及已注入成品安装包（YouTube-ZHSub.ipa，基于 YTKACE 1.3.1 / YouTube 21.51.1，含去广告与后台播放）。"
