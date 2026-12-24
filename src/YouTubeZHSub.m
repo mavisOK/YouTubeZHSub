@@ -24,10 +24,8 @@ static NSString * const kYZHPrefLLMEndpoint  = @"YZH_LLMEndpoint";
 static NSString * const kYZHPrefLLMAPIKey    = @"YZH_LLMAPIKey";
 static NSString * const kYZHPrefLLMModel     = @"YZH_LLMModel";
 static NSString * const kYZHPrefFontSize     = @"YZH_FontSize";
-static NSString * const kYZHPrefShowFloatButton = @"YZH_ShowFloatButton";
 
 static const NSInteger kYZHOverlayTag = 0x595A4853; // 'YZHS'
-static const NSInteger kYZHFloatTag = 0x595A4846; // 'YZHF'
 
 @interface YZHConfig : NSObject
 + (instancetype)shared;
@@ -38,7 +36,6 @@ static const NSInteger kYZHFloatTag = 0x595A4846; // 'YZHF'
 @property (nonatomic, copy) NSString *llmAPIKey;
 @property (nonatomic, copy) NSString *llmModel;
 @property (nonatomic, assign) CGFloat fontSize;
-@property (nonatomic, assign) BOOL showFloatButton;
 @end
 
 @implementation YZHConfig
@@ -69,8 +66,7 @@ static const NSInteger kYZHFloatTag = 0x595A4846; // 'YZHF'
         kYZHPrefLLMEndpoint: @"https://zenmux.ai/api/v1/chat/completions",
         kYZHPrefLLMAPIKey: @"",
         kYZHPrefLLMModel: @"gpt-4o-mini",
-        kYZHPrefFontSize: @19.0,
-        kYZHPrefShowFloatButton: @YES
+        kYZHPrefFontSize: @19.0
     } mutableCopy];
 
     // Optional plist override in Documents or main bundle
@@ -118,9 +114,6 @@ static const NSInteger kYZHFloatTag = 0x595A4846; // 'YZHF'
 - (void)setFontSize:(CGFloat)fontSize {
     [[NSUserDefaults standardUserDefaults] setDouble:(double)fontSize forKey:kYZHPrefFontSize];
 }
-
-- (BOOL)showFloatButton { return [[NSUserDefaults standardUserDefaults] boolForKey:kYZHPrefShowFloatButton]; }
-- (void)setShowFloatButton:(BOOL)showFloatButton { [[NSUserDefaults standardUserDefaults] setBool:showFloatButton forKey:kYZHPrefShowFloatButton]; }
 
 @end
 
@@ -593,10 +586,8 @@ static NSString *YZHExtractVisibleTextFromView(UIView *view) {
 
 static void YZHCollectCaptionViews(UIView *view, NSMutableArray<UIView *> *out);
 @class YZHSubtitlePillView;
-@class YZHFloatingSettingsButton;
 static void YZHPresentSubtitleLookup(YZHSubtitlePillView *pill);
 static void YZHShowSettingsMenu(void);
-static void YZHEnsureGlobalOverlay(void);
 
 #pragma mark - Native-Styled Subtitle Pill Overlay
 
@@ -604,8 +595,6 @@ static const NSInteger kYZHPassthroughTag = 0x595A4850; // 'YZHP'
 
 @interface YZHPassthroughOverlayView : UIView
 @property (nonatomic, weak) YZHSubtitlePillView *pillView;
-@property (nonatomic, weak) YZHFloatingSettingsButton *floatButton;
-- (void)ensureFloatingButton;
 @end
 
 @interface YZHSubtitlePillView : UIView
@@ -715,153 +704,22 @@ static const NSInteger kYZHPassthroughTag = 0x595A4850; // 'YZHP'
 
 @end
 
-@interface YZHFloatingSettingsButton : UIButton
-- (void)handleTap:(UITapGestureRecognizer *)gr;
-- (void)handlePan:(UIPanGestureRecognizer *)gr;
-@end
-
-@implementation YZHFloatingSettingsButton {
-    BOOL _dragged;
-}
-
-- (instancetype)initWithFrame:(CGRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.tag = kYZHFloatTag;
-        self.userInteractionEnabled = YES;
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.62];
-        self.layer.cornerRadius = 19.0;
-        self.layer.masksToBounds = YES;
-        self.layer.borderWidth = 0.5;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
-        [self setTitle:@"译" forState:UIControlStateNormal];
-        [self setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        self.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-        self.hidden = ![YZHConfig shared].showFloatButton;
-
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
-        [self addGestureRecognizer:tap];
-        [self addGestureRecognizer:pan];
-    }
-    return self;
-}
-
-- (void)handleTap:(UITapGestureRecognizer *)gr {
-    @try {
-        if (gr.state == UIGestureRecognizerStateRecognized && !_dragged) {
-            YZHShowSettingsMenu();
-        }
-        _dragged = NO;
-    } @catch (__unused NSException *e) {
-        return;
-    }
-}
-
-- (void)handlePan:(UIPanGestureRecognizer *)gr {
-    @try {
-        UIView *host = self.superview;
-        if (!host) return;
-        CGPoint translation = [gr translationInView:host];
-        if (gr.state == UIGestureRecognizerStateBegan) {
-            _dragged = NO;
-        }
-        if (fabs(translation.x) > 3.0 || fabs(translation.y) > 3.0) {
-            _dragged = YES;
-        }
-        CGPoint center = CGPointMake(self.center.x + translation.x, self.center.y + translation.y);
-        CGFloat half = self.bounds.size.width / 2.0;
-        center.x = MIN(MAX(center.x, half + 6.0), host.bounds.size.width - half - 6.0);
-        center.y = MIN(MAX(center.y, half + 18.0), host.bounds.size.height - half - 18.0);
-        self.center = center;
-        [gr setTranslation:CGPointZero inView:host];
-    } @catch (__unused NSException *e) {
-        return;
-    }
-}
-
-@end
-
 @implementation YZHPassthroughOverlayView
 
-- (void)ensureFloatingButton {
-    YZHFloatingSettingsButton *button = self.floatButton;
-    if (!button || button.superview != self) {
-        UIView *existing = [self viewWithTag:kYZHFloatTag];
-        if ([existing isKindOfClass:[YZHFloatingSettingsButton class]]) {
-            button = (YZHFloatingSettingsButton *)existing;
-        } else {
-            button = [[YZHFloatingSettingsButton alloc] initWithFrame:CGRectMake(0, 0, 38.0, 38.0)];
-            CGFloat x = self.bounds.size.width - 38.0 - 12.0;
-            CGFloat y = MAX(72.0, self.bounds.size.height * 0.38);
-            button.frame = CGRectMake(x, y, 38.0, 38.0);
-            [self addSubview:button];
-        }
-        self.floatButton = button;
-    }
-    button.hidden = ![YZHConfig shared].showFloatButton;
-    [self bringSubviewToFront:button];
-}
-
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    YZHFloatingSettingsButton *button = self.floatButton;
-    if (button && !button.hidden && button.alpha > 0.01 && button.userInteractionEnabled) {
-        CGPoint buttonPoint = [self convertPoint:point toView:button];
-        if ([button pointInside:buttonPoint withEvent:event]) {
-            UIView *hit = [button hitTest:buttonPoint withEvent:event];
-            return hit ?: button;
-        }
-    }
-
     YZHSubtitlePillView *pill = self.pillView;
-    if (pill && !pill.hidden && pill.alpha > 0.01 && pill.userInteractionEnabled) {
-        CGPoint pillPoint = [self convertPoint:point toView:pill];
-        if ([pill pointInside:pillPoint withEvent:event]) {
-            UIView *hit = [pill hitTest:pillPoint withEvent:event];
-            return hit ?: pill;
-        }
+    if (!pill || pill.hidden || pill.alpha < 0.01 || !pill.userInteractionEnabled) {
+        return nil;
     }
-    return nil;
+    CGPoint pillPoint = [self convertPoint:point toView:pill];
+    if (![pill pointInside:pillPoint withEvent:event]) {
+        return nil;
+    }
+    UIView *hit = [pill hitTest:pillPoint withEvent:event];
+    return hit ?: pill;
 }
 
 @end
-
-static UIWindow *YZHKeyWindow(void) {
-    UIWindow *keyWindow = nil;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (window.isKeyWindow) return window;
-            if (!keyWindow) keyWindow = window;
-        }
-    }
-    return keyWindow;
-}
-
-static void YZHEnsureGlobalOverlay(void) {
-    @try {
-        UIWindow *window = YZHKeyWindow();
-        if (!window) return;
-        UIView *existing = [window viewWithTag:kYZHPassthroughTag];
-        YZHPassthroughOverlayView *overlay = nil;
-        if ([existing isKindOfClass:[YZHPassthroughOverlayView class]]) {
-            overlay = (YZHPassthroughOverlayView *)existing;
-        } else {
-            overlay = [[YZHPassthroughOverlayView alloc] initWithFrame:window.bounds];
-            overlay.tag = kYZHPassthroughTag;
-            overlay.backgroundColor = [UIColor clearColor];
-            overlay.opaque = NO;
-            overlay.userInteractionEnabled = YES;
-            overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            [window addSubview:overlay];
-        }
-        overlay.frame = window.bounds;
-        [overlay ensureFloatingButton];
-        [window bringSubviewToFront:overlay];
-    } @catch (__unused NSException *e) {
-        return;
-    }
-}
 
 #pragma mark - Caption Overlay Coordinator
 
@@ -963,7 +821,6 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
         [window addSubview:overlay];
     }
     overlay.frame = window.bounds;
-    [overlay ensureFloatingButton];
     [window bringSubviewToFront:overlay];
     return overlay;
 }
@@ -1499,6 +1356,9 @@ static void YZHPresentSubtitleLookup(YZHSubtitlePillView *pill) {
                 @"savedAt": @([[NSDate date] timeIntervalSince1970])
             });
         }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"设置 / 生词本" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            YZHShowSettingsMenu();
+        }]];
         [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
         YZHPresentAlertController(ac);
     } @catch (__unused NSException *e) {
@@ -1627,13 +1487,6 @@ static void YZHShowSettingsMenu(void) {
         YZHShowVocabBook();
     }]];
 
-    [ac addAction:[UIAlertAction actionWithTitle:(cfg.showFloatButton ? @"隐藏悬浮「译」按钮" : @"显示悬浮「译」按钮")
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(__unused UIAlertAction *a) {
-        cfg.showFloatButton = !cfg.showFloatButton;
-        YZHEnsureGlobalOverlay();
-    }]];
-
     [ac addAction:[UIAlertAction actionWithTitle:@"清空翻译缓存"
                                            style:UIAlertActionStyleDestructive
                                          handler:^(__unused UIAlertAction *a) {
@@ -1650,7 +1503,7 @@ static void YZHShowSettingsMenu(void) {
 @interface YZHGestureHandler : NSObject
 + (instancetype)shared;
 - (void)attachToKeyWindow;
-- (void)handleThreeFingerDoubleTap:(UITapGestureRecognizer *)gr;
+- (void)handleTwoFingerLongPress:(UILongPressGestureRecognizer *)gr;
 @end
 
 @implementation YZHGestureHandler
@@ -1671,18 +1524,18 @@ static void YZHShowSettingsMenu(void) {
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
                 BOOL already = NO;
                 for (UIGestureRecognizer *gr in w.gestureRecognizers) {
-                    if ([gr.name isEqualToString:@"YZHThreeFingerDoubleTap"]) {
+                    if ([gr.name isEqualToString:@"YZHTwoFingerLongPress"]) {
                         already = YES;
                         break;
                     }
                 }
                 if (!already) {
-                    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleThreeFingerDoubleTap:)];
-                    tap.numberOfTouchesRequired = 3;
-                    tap.numberOfTapsRequired = 2;
-                    tap.cancelsTouchesInView = NO;
-                    tap.name = @"YZHThreeFingerDoubleTap";
-                    [w addGestureRecognizer:tap];
+                    UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleTwoFingerLongPress:)];
+                    press.numberOfTouchesRequired = 2;
+                    press.minimumPressDuration = 0.55;
+                    press.cancelsTouchesInView = NO;
+                    press.name = @"YZHTwoFingerLongPress";
+                    [w addGestureRecognizer:press];
                 }
             }
         }
@@ -1691,9 +1544,9 @@ static void YZHShowSettingsMenu(void) {
     }
 }
 
-- (void)handleThreeFingerDoubleTap:(UITapGestureRecognizer *)gr {
+- (void)handleTwoFingerLongPress:(UILongPressGestureRecognizer *)gr {
     @try {
-        if (gr.state == UIGestureRecognizerStateRecognized) {
+        if (gr.state == UIGestureRecognizerStateBegan) {
             YZHShowSettingsMenu();
         }
     } @catch (__unused NSException *e) {
@@ -1807,7 +1660,6 @@ static void YZHInstallHooks(void) {
         }
 
         [[YZHGestureHandler shared] attachToKeyWindow];
-        YZHEnsureGlobalOverlay();
         [[YZHCaptionScanner shared] start];
     });
 }
@@ -1826,7 +1678,6 @@ static void YZHInit(void) {
                                                   usingBlock:^(__unused NSNotification *note) {
         @try {
             [[YZHGestureHandler shared] attachToKeyWindow];
-            YZHEnsureGlobalOverlay();
         } @catch (__unused NSException *e) {
         }
     }];
