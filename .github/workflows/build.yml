@@ -1,0 +1,192 @@
+name: Build YouTubeZHSub (.dylib & YouTube-ZHSub.ipa)
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Base YouTube .ipa URL (defaults to YTKACE 1.3.1 YouTube 21.51.1)"
+        required: false
+        default: "https://github.com/itzzace/ytkace/releases/download/v1.3.1/YTKACE_1.3.1_YouTube_21.51.1.ipa"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux iOS toolchain, SDK, and injection tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl ca-certificates xz-utils zip unzip python3 python3-pip file
+
+          THEOS_ROOT="$GITHUB_WORKSPACE/.theos-linux"
+          mkdir -p "$THEOS_ROOT/toolchain" "$THEOS_ROOT/sdks"
+
+          # Official Theos Linux installer uses this x86_64 iOS LLVM toolchain.
+          curl -fL --retry 4 --retry-delay 4 \
+            -o /tmp/iOSToolchain-x86_64.tar.xz \
+            "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz"
+          tar -xJf /tmp/iOSToolchain-x86_64.tar.xz -C "$THEOS_ROOT/toolchain"
+
+          curl -fL --retry 4 --retry-delay 4 \
+            -o /tmp/iPhoneOS16.5.sdk.tar.xz \
+            "https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz"
+          tar -xJf /tmp/iPhoneOS16.5.sdk.tar.xz -C "$THEOS_ROOT/sdks"
+
+          echo "$THEOS_ROOT/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
+          echo "THEOS_ROOT=$THEOS_ROOT" >> "$GITHUB_ENV"
+          echo "IOS_SDK=$THEOS_ROOT/sdks/iPhoneOS16.5.sdk" >> "$GITHUB_ENV"
+
+          python3 -m pip install --upgrade pip --break-system-packages
+          python3 -m pip install --force-reinstall --break-system-packages \
+            "https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Compile YouTubeZHSub.dylib (arm64 iOS)
+        run: |
+          set -euo pipefail
+          export PATH="$THEOS_ROOT/toolchain/linux/iphone/bin:$PATH"
+          echo "Using iOS SDK: $IOS_SDK"
+          clang --version | head -n 1
+
+          clang \
+            -target arm64-apple-ios14.0 \
+            -isysroot "$IOS_SDK" \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            -framework Security \
+            -lobjc \
+            -install_name @rpath/YouTubeZHSub.dylib \
+            -o YouTubeZHSub.dylib \
+            src/YouTubeZHSub.m \
+            src/fishhook.c
+
+          file YouTubeZHSub.dylib
+          file YouTubeZHSub.dylib | grep -q "Mach-O 64-bit"
+          file YouTubeZHSub.dylib | grep -q "arm64"
+          file YouTubeZHSub.dylib | grep -q "dynamically linked shared library"
+          otool -L YouTubeZHSub.dylib
+          otool -D YouTubeZHSub.dylib
+
+      - name: Upload YouTubeZHSub.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeZHSub-dylib
+          path: YouTubeZHSub.dylib
+          retention-days: 30
+
+      - name: Inject YouTubeZHSub.dylib into YouTube IPA
+        env:
+          IPA_URL: ${{ github.event.inputs.ipa_url || 'https://github.com/itzzace/ytkace/releases/download/v1.3.1/YTKACE_1.3.1_YouTube_21.51.1.ipa' }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$THEOS_ROOT/toolchain/linux/iphone/bin:$PATH"
+          echo "Downloading base IPA from: $IPA_URL"
+          curl -fL --retry 4 --retry-delay 4 "$IPA_URL" -o YouTube-raw.ipa
+
+          python3 -m pip install --break-system-packages lief
+          rm -rf /tmp/yzh-stock
+          mkdir -p /tmp/yzh-stock
+          unzip -q YouTube-raw.ipa -d /tmp/yzh-stock
+          echo "==== Base IPA dylibs ===="
+          unzip -l YouTube-raw.ipa | grep -E '\.dylib$' || true
+          echo "==== Base IPA Frameworks / YTKACE payloads ===="
+          unzip -l YouTube-raw.ipa | grep -E 'Frameworks/.*\.(dylib|framework)|YTKACE' || true
+          echo "==== Base YouTube @rpath loads ===="
+          otool -L /tmp/yzh-stock/Payload/YouTube.app/YouTube | grep '@rpath' || true
+
+          python3 - <<'PY'
+          import os, shutil, lief
+          app = "/tmp/yzh-stock/Payload/YouTube.app"
+          binary_path = os.path.join(app, "YouTube")
+          binary = lief.parse(binary_path)
+          removed = []
+          for lib in list(binary.libraries):
+              name = lib.name or ""
+              if "YTKACE" in name or "CydiaSubstrate" in name or "libsubstrate" in name or "Alderis" in name:
+                  if not binary.remove(lib):
+                      raise SystemExit(f"failed to remove load command {name}")
+                  removed.append(name)
+          if not removed:
+              raise SystemExit("no YTKACE/substrate load command found to remove")
+          stripped = binary_path + ".stripped"
+          binary.write(stripped)
+          os.replace(stripped, binary_path)
+          os.chmod(binary_path, 0o755)
+          for rel in ("Frameworks/YTKACE.dylib", "YTKACE.bundle", "PlugIns/OpenInYTKACE.appex"):
+              path = os.path.join(app, rel)
+              if os.path.isdir(path):
+                  shutil.rmtree(path)
+              elif os.path.isfile(path):
+                  os.remove(path)
+          print("removed load commands:", ", ".join(removed))
+          PY
+
+          echo "==== Stock YouTube @rpath loads after YTKACE strip ===="
+          otool -L /tmp/yzh-stock/Payload/YouTube.app/YouTube | grep '@rpath' || true
+          if otool -L /tmp/yzh-stock/Payload/YouTube.app/YouTube | grep -q YTKACE; then
+            echo "YTKACE.dylib is still linked" >&2
+            exit 1
+          fi
+          test ! -e /tmp/yzh-stock/Payload/YouTube.app/Frameworks/YTKACE.dylib
+          rm -f YouTube-stock.ipa
+          (cd /tmp/yzh-stock && zip -qr /tmp/YouTube-stock.ipa Payload)
+          mv /tmp/YouTube-stock.ipa YouTube-stock.ipa
+
+          cyan -i YouTube-stock.ipa -o YouTube-ZHSub.ipa -f YouTubeZHSub.dylib -u -w -g --overwrite
+          ls -lh YouTube-ZHSub.ipa
+
+          unzip -l YouTube-ZHSub.ipa | grep -F "Payload/YouTube.app/Frameworks/YouTubeZHSub.dylib"
+          if unzip -l YouTube-ZHSub.ipa | grep -q YTKACE; then
+            echo "YTKACE payload is still inside the IPA" >&2
+            exit 1
+          fi
+          rm -rf /tmp/yzh-verify
+          mkdir -p /tmp/yzh-verify
+          unzip -o -q YouTube-ZHSub.ipa \
+            "Payload/YouTube.app/YouTube" \
+            "Payload/YouTube.app/Frameworks/YouTubeZHSub.dylib" \
+            -d /tmp/yzh-verify
+          echo "==== Final otool -L ===="
+          otool -L /tmp/yzh-verify/Payload/YouTube.app/YouTube
+          otool -L /tmp/yzh-verify/Payload/YouTube.app/YouTube | grep -F "@rpath/YouTubeZHSub.dylib"
+          if otool -L /tmp/yzh-verify/Payload/YouTube.app/YouTube | grep -q YTKACE; then
+            echo "YTKACE.dylib is still loaded by YouTube" >&2
+            exit 1
+          fi
+          file /tmp/yzh-verify/Payload/YouTube.app/YouTube | grep -q "arm64"
+          otool -l /tmp/yzh-verify/Payload/YouTube.app/YouTube | grep -A3 -E "LC_LOAD_DYLIB|LC_LOAD_WEAK_DYLIB" | grep -F "@rpath/YouTubeZHSub.dylib"
+          unzip -t YouTube-ZHSub.ipa >/dev/null
+
+      - name: Upload injected YouTube-ZHSub.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTube-ZHSub-ipa
+          path: YouTube-ZHSub.ipa
+          retention-days: 14
+
+      - name: Publish GitHub Release with direct downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.0-latest"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          git push --delete origin "$TAG" 2>/dev/null || true
+          gh release create "$TAG" \
+            YouTube-ZHSub.ipa \
+            YouTubeZHSub.dylib \
+            --title "YouTubeZHSub Latest Build (stock YouTube 21.51.1)" \
+            --notes "自动云端编译的 iPad/iOS YouTube 实时中英双语字幕插件（YouTubeZHSub.dylib）及已注入成品安装包（YouTube-ZHSub.ipa）。基座为 YouTube 21.51.1，已移除 YTKACE UI 插件，仅保留 YouTubeZHSub.dylib。"

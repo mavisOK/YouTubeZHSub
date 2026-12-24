@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 是否默认开启中文字幕翻译 -->
+    <key>Enabled</key>
+    <true/>
+    <!-- 显示模式: 0 = 中英双语, 1 = 纯中文 -->
+    <key>DisplayMode</key>
+    <integer>0</integer>
+    <!-- 翻译引擎: 0 = 免费 Google 翻译, 1 = 自定义 OpenAI 兼容大模型 -->
+    <key>Engine</key>
+    <integer>0</integer>
+    <!-- 自定义大模型 API 地址 (支持 ZenMux / 硅基流动 / DeepSeek / OpenAI) -->
+    <key>LLMEndpoint</key>
+    <string>https://zenmux.ai/api/v1/chat/completions</string>
+    <!-- 你的 API Key -->
+    <key>LLMAPIKey</key>
+    <string></string>
+    <!-- 模型名称 -->
+    <key>LLMModel</key>
+    <string>gpt-4o-mini</string>
+    <!-- iPad 字幕字号 (14 - 32) -->
+    <key>FontSize</key>
+    <real>19.0</real>
+</dict>
+</plist>
