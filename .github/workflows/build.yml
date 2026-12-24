@@ -15,34 +15,69 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile YouTubeZHSub.dylib (arm64 iOS 15+)
+      - name: Install Linux iOS toolchain, SDK, and injection tools
         run: |
-          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
-          echo "Using iOS SDK: $SDK_PATH"
-          xcrun --sdk iphoneos clang \
-            -arch arm64 \
-            -miphoneos-version-min=15.0 \
-            -isysroot "$SDK_PATH" \
-            -shared \
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl ca-certificates xz-utils zip unzip python3 python3-pip file
+
+          THEOS_ROOT="$GITHUB_WORKSPACE/.theos-linux"
+          mkdir -p "$THEOS_ROOT/toolchain" "$THEOS_ROOT/sdks"
+
+          # Official Theos Linux installer uses this x86_64 iOS LLVM toolchain.
+          curl -fL --retry 4 --retry-delay 4 \
+            -o /tmp/iOSToolchain-x86_64.tar.xz \
+            "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz"
+          tar -xJf /tmp/iOSToolchain-x86_64.tar.xz -C "$THEOS_ROOT/toolchain"
+
+          curl -fL --retry 4 --retry-delay 4 \
+            -o /tmp/iPhoneOS16.5.sdk.tar.xz \
+            "https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz"
+          tar -xJf /tmp/iPhoneOS16.5.sdk.tar.xz -C "$THEOS_ROOT/sdks"
+
+          echo "$THEOS_ROOT/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
+          echo "THEOS_ROOT=$THEOS_ROOT" >> "$GITHUB_ENV"
+          echo "IOS_SDK=$THEOS_ROOT/sdks/iPhoneOS16.5.sdk" >> "$GITHUB_ENV"
+
+          python3 -m pip install --upgrade pip --break-system-packages
+          python3 -m pip install --force-reinstall --break-system-packages \
+            "https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Compile YouTubeZHSub.dylib (arm64 iOS)
+        run: |
+          set -euo pipefail
+          export PATH="$THEOS_ROOT/toolchain/linux/iphone/bin:$PATH"
+          echo "Using iOS SDK: $IOS_SDK"
+          clang --version | head -n 1
+
+          clang \
+            -target arm64-apple-ios14.0 \
+            -isysroot "$IOS_SDK" \
+            -dynamiclib \
             -fobjc-arc \
-            -fvisibility=hidden \
             -O2 \
-            -Wall -Wextra -Wno-unused-parameter -Wno-undeclared-selector \
             -framework Foundation \
             -framework UIKit \
+            -framework CoreGraphics \
             -framework QuartzCore \
+            -lobjc \
             -install_name @rpath/YouTubeZHSub.dylib \
             -o YouTubeZHSub.dylib \
             src/YouTubeZHSub.m
 
-          install_name_tool -id @rpath/YouTubeZHSub.dylib YouTubeZHSub.dylib
           file YouTubeZHSub.dylib
+          file YouTubeZHSub.dylib | grep -q "Mach-O 64-bit"
+          file YouTubeZHSub.dylib | grep -q "arm64"
+          file YouTubeZHSub.dylib | grep -q "dynamically linked shared library"
           otool -L YouTubeZHSub.dylib
+          otool -D YouTubeZHSub.dylib
 
       - name: Upload YouTubeZHSub.dylib artifact
         uses: actions/upload-artifact@v4
@@ -55,12 +90,22 @@ jobs:
         env:
           IPA_URL: ${{ github.event.inputs.ipa_url || 'https://github.com/itzzace/ytkace/releases/download/v1.3.1/YTKACE_1.3.1_YouTube_21.51.1.ipa' }}
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$THEOS_ROOT/toolchain/linux/iphone/bin:$PATH"
           echo "Downloading base IPA from: $IPA_URL"
-          curl -fL "$IPA_URL" -o YouTube-raw.ipa
-          cyan -i YouTube-raw.ipa -o YouTube-ZHSub.ipa -f YouTubeZHSub.dylib -u -w -g
+          curl -fL --retry 4 --retry-delay 4 "$IPA_URL" -o YouTube-raw.ipa
+          cyan -i YouTube-raw.ipa -o YouTube-ZHSub.ipa -f YouTubeZHSub.dylib -u -w -g --overwrite
           ls -lh YouTube-ZHSub.ipa
+
+          unzip -l YouTube-ZHSub.ipa | grep -F "Payload/YouTube.app/Frameworks/YouTubeZHSub.dylib"
+          rm -rf /tmp/yzh-verify
+          mkdir -p /tmp/yzh-verify
+          unzip -o -q YouTube-ZHSub.ipa \
+            "Payload/YouTube.app/YouTube" \
+            "Payload/YouTube.app/Frameworks/YouTubeZHSub.dylib" \
+            -d /tmp/yzh-verify
+          otool -l /tmp/yzh-verify/Payload/YouTube.app/YouTube | grep -A3 -E "LC_LOAD_DYLIB|LC_LOAD_WEAK_DYLIB" | grep -F "@rpath/YouTubeZHSub.dylib"
+          unzip -t YouTube-ZHSub.ipa >/dev/null
 
       - name: Upload injected YouTube-ZHSub.ipa artifact
         uses: actions/upload-artifact@v4
