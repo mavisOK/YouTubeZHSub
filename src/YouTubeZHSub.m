@@ -1,49 +1,18 @@
 //
 //  YouTubeZHSub.m
 //  Standalone sideload-safe real-time Chinese / Bilingual subtitle tweak
-//  for YouTube iOS / iPadOS (19.x - 20.x+).
+//  for YouTube iOS / iPadOS (19.x - 21.x+).
 //
 //  Zero jailbreak / CydiaSubstrate / ElleKit dependencies.
 //  Uses pure Objective-C runtime swizzling via __attribute__((constructor)).
+//  Caption text is read only from public UIKit / CoreAnimation APIs.
 //
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <os/lock.h>
-
-#pragma mark - Minimal Forward Declarations (YouTube iOS 19.x-20.x)
-
-@protocol YZH_YTIntervalTree <NSObject>
-@optional
-- (void)enumerateAllIntervalsWithBlock:(void (^)(id interval))block;
-- (NSUInteger)count;
-@end
-
-@protocol YZH_MLFormat3Captions <NSObject>
-@optional
-- (id<YZH_YTIntervalTree>)captions;
-@end
-
-@protocol YZH_MLCaption <NSObject>
-@optional
-- (CGFloat)startTime;
-- (CGFloat)endTime;
-- (CGFloat)start;
-- (CGFloat)stop;
-- (NSArray *)segments;
-@end
-
-@protocol YZH_MLCaptionSegment <NSObject>
-@optional
-- (NSString *)text;
-@end
-
-@protocol YZH_YTCaptionViewController <NSObject>
-@optional
-- (UIView *)captionView;
-@end
+#import <objc/message.h>
 
 #pragma mark - Configuration
 
@@ -174,6 +143,12 @@ static BOOL YZHIsPredominantlyChinese(NSString *text) {
     }
     if (letters == 0) return YES; // punctuation / numbers only
     return ((double)cjk / (double)letters) >= 0.45;
+}
+
+static NSString *YZHTruncate(NSString *text, NSUInteger maxLen) {
+    if (![text isKindOfClass:[NSString class]] || text.length == 0) return @"（无）";
+    if (text.length <= maxLen) return text;
+    return [[text substringToIndex:maxLen] stringByAppendingString:@"…"];
 }
 
 #pragma mark - Translation Engine (Google Translate Free + OpenAI-Compatible LLM)
@@ -470,47 +445,115 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
 
 @end
 
-#pragma mark - Cue Index & Segment-to-Cue Weak Map
+#pragma mark - Diagnostics
 
-@interface YZHCue : NSObject
-@property (nonatomic, assign) CGFloat startTime;
-@property (nonatomic, assign) CGFloat endTime;
-@property (nonatomic, copy) NSString *text;
-@end
+static BOOL gYZHCaptionViewFound = NO;
+static NSString *gYZHLastDetectedCaption = nil;
 
-@implementation YZHCue
-@end
-
-static os_unfair_lock gSegmentMapLock = OS_UNFAIR_LOCK_INIT;
-static NSMapTable<id, YZHCue *> *gSegmentToCueMap = nil;
-static YZHCue *gLastRenderedCue = nil;
-static CFAbsoluteTime gLastRenderedTime = 0;
-
-static void YZHRecordSegmentRead(id segment, NSString *fallbackText) {
-    os_unfair_lock_lock(&gSegmentMapLock);
-    YZHCue *cue = gSegmentToCueMap ? [gSegmentToCueMap objectForKey:segment] : nil;
-    if (!cue && fallbackText.length > 0) {
-        NSString *norm = YZHNormalizeText(fallbackText);
-        if (norm.length > 0) {
-            cue = [[YZHCue alloc] init];
-            cue.startTime = 0;
-            cue.endTime = 3.5;
-            cue.text = norm;
-        }
-    }
-    if (cue) {
-        gLastRenderedCue = cue;
-        gLastRenderedTime = CFAbsoluteTimeGetCurrent();
-    }
-    os_unfair_lock_unlock(&gSegmentMapLock);
+static void YZHSetDiagnostics(BOOL found, NSString * _Nullable text) {
+    gYZHCaptionViewFound = found;
+    gYZHLastDetectedCaption = [text copy];
 }
+
+#pragma mark - Safe Text Extraction
+
+static BOOL YZHMethodReturnsObjectNoArgs(id obj, SEL sel) {
+    if (!obj || !sel) return NO;
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return NO;
+    if (method_getNumberOfArguments(m) != 2) return NO;
+    const char *types = method_getTypeEncoding(m);
+    return (types && types[0] == '@');
+}
+
+static NSString *YZHStringFromUnknownTextValue(id value) {
+    if ([value isKindOfClass:[NSString class]]) {
+        return (NSString *)value;
+    }
+    if ([value isKindOfClass:[NSAttributedString class]]) {
+        return [(NSAttributedString *)value string];
+    }
+    return nil;
+}
+
+static NSString *YZHSafeCallObjectGetter(id obj, SEL sel) {
+    if (!YZHMethodReturnsObjectNoArgs(obj, sel)) return nil;
+    @try {
+        id value = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+        return YZHStringFromUnknownTextValue(value);
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+static void YZHCollectSafeTextInView(UIView *view, NSMutableArray<NSString *> *parts) {
+    if (!view || view.tag == kYZHOverlayTag) return;
+    @try {
+        if (view.hidden) return;
+
+        if ([view isKindOfClass:[UILabel class]]) {
+            UILabel *lbl = (UILabel *)view;
+            NSString *t = lbl.text;
+            if (t.length == 0) t = lbl.attributedText.string;
+            if (t.length > 0) [parts addObject:t];
+        } else if ([view isKindOfClass:[UITextView class]]) {
+            UITextView *tv = (UITextView *)view;
+            NSString *t = tv.text;
+            if (t.length == 0) t = tv.attributedText.string;
+            if (t.length > 0) [parts addObject:t];
+        } else {
+            NSString *acc = view.accessibilityLabel;
+            if ([acc isKindOfClass:[NSString class]] && acc.length > 0) {
+                [parts addObject:acc];
+            }
+            NSString *attr = YZHSafeCallObjectGetter(view, @selector(attributedText));
+            if (attr.length > 0) {
+                [parts addObject:attr];
+            } else {
+                NSString *plain = YZHSafeCallObjectGetter(view, @selector(text));
+                if (plain.length > 0) [parts addObject:plain];
+            }
+        }
+
+        NSArray<CALayer *> *sublayers = view.layer.sublayers;
+        for (CALayer *sublayer in sublayers) {
+            if (![sublayer isKindOfClass:[CATextLayer class]] || sublayer.hidden) continue;
+            id str = [(CATextLayer *)sublayer string];
+            NSString *layerText = YZHStringFromUnknownTextValue(str);
+            if (layerText.length > 0) [parts addObject:layerText];
+        }
+
+        for (UIView *sub in view.subviews) {
+            YZHCollectSafeTextInView(sub, parts);
+        }
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+static NSString *YZHExtractVisibleTextFromView(UIView *view) {
+    if (!view) return nil;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    YZHCollectSafeTextInView(view, parts);
+    if (parts.count == 0) return nil;
+    NSString *joined = YZHNormalizeText([parts componentsJoinedByString:@" "]);
+    return joined.length > 0 ? joined : nil;
+}
+
+static void YZHCollectCaptionViews(UIView *view, NSMutableArray<UIView *> *out);
+@class YZHSubtitlePillView;
+static void YZHPresentSubtitleLookup(YZHSubtitlePillView *pill);
 
 #pragma mark - Native-Styled Subtitle Pill Overlay
 
 @interface YZHSubtitlePillView : UIView
 @property (nonatomic, strong) UILabel *zhLabel;
 @property (nonatomic, strong) UILabel *enLabel;
+@property (nonatomic, copy) NSString *currentEnglish;
+@property (nonatomic, copy) NSString *currentChinese;
 - (void)updateWithChinese:(nullable NSString *)zh english:(nullable NSString *)en;
+- (CGSize)preferredSizeForMaxWidth:(CGFloat)maxWidth;
+- (void)handleLookupTap:(UITapGestureRecognizer *)gr;
 @end
 
 @implementation YZHSubtitlePillView
@@ -519,27 +562,33 @@ static void YZHRecordSegmentRead(id segment, NSString *fallbackText) {
     self = [super initWithFrame:frame];
     if (self) {
         self.tag = kYZHOverlayTag;
-        self.userInteractionEnabled = NO;
+        self.userInteractionEnabled = YES;
         self.backgroundColor = [UIColor colorWithWhite:0.03 alpha:0.78];
         self.layer.cornerRadius = 7.0;
         self.layer.masksToBounds = YES;
         self.hidden = YES;
+        self.translatesAutoresizingMaskIntoConstraints = YES;
+        self.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleLookupTap:)];
+        tap.cancelsTouchesInView = YES;
+        [self addGestureRecognizer:tap];
 
         _zhLabel = [[UILabel alloc] init];
         _zhLabel.numberOfLines = 0;
         _zhLabel.textAlignment = NSTextAlignmentCenter;
-        _zhLabel.textColor = [UIColor whiteColor];
+        _zhLabel.textColor = [UIColor colorWithRed:1.0 green:0.95 blue:0.78 alpha:0.96];
         _zhLabel.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.65];
         _zhLabel.shadowOffset = CGSizeMake(0, 1);
 
         _enLabel = [[UILabel alloc] init];
         _enLabel.numberOfLines = 0;
         _enLabel.textAlignment = NSTextAlignmentCenter;
-        _enLabel.textColor = [UIColor colorWithWhite:0.88 alpha:0.95];
+        _enLabel.textColor = [UIColor whiteColor];
         _enLabel.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.65];
         _enLabel.shadowOffset = CGSizeMake(0, 1);
 
-        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_zhLabel, _enLabel]];
+        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_enLabel, _zhLabel]];
         stack.axis = UILayoutConstraintAxisVertical;
         stack.spacing = 3.0;
         stack.alignment = UIStackViewAlignmentCenter;
@@ -559,12 +608,16 @@ static void YZHRecordSegmentRead(id segment, NSString *fallbackText) {
 - (void)updateWithChinese:(nullable NSString *)zh english:(nullable NSString *)en {
     YZHConfig *cfg = [YZHConfig shared];
     CGFloat sz = cfg.fontSize;
-    _zhLabel.font = [UIFont systemFontOfSize:sz weight:UIFontWeightMedium];
-    _enLabel.font = [UIFont systemFontOfSize:MAX(12.0, sz - 3.5) weight:UIFontWeightRegular];
+    _enLabel.font = [UIFont systemFontOfSize:sz weight:UIFontWeightSemibold];
+    _zhLabel.font = [UIFont systemFontOfSize:MAX(12.0, sz - 2.0) weight:UIFontWeightMedium];
+    _enLabel.textColor = [UIColor whiteColor];
+    _zhLabel.textColor = [UIColor colorWithRed:1.0 green:0.95 blue:0.78 alpha:0.96];
 
     BOOL showZH = (zh.length > 0);
     BOOL showEN = (cfg.displayMode == 0 && en.length > 0);
 
+    self.currentEnglish = en ?: @"";
+    self.currentChinese = zh ?: @"";
     _zhLabel.text = zh;
     _zhLabel.hidden = !showZH;
     _enLabel.text = en;
@@ -573,36 +626,59 @@ static void YZHRecordSegmentRead(id segment, NSString *fallbackText) {
     self.hidden = (!showZH && !showEN);
 }
 
+- (CGSize)preferredSizeForMaxWidth:(CGFloat)maxWidth {
+    CGFloat inner = MAX(40.0, maxWidth - 24.0);
+    _zhLabel.preferredMaxLayoutWidth = inner;
+    _enLabel.preferredMaxLayoutWidth = inner;
+    CGSize fit = [self systemLayoutSizeFittingSize:CGSizeMake(maxWidth, UILayoutFittingCompressedSize.height)
+                     withHorizontalFittingPriority:UILayoutPriorityRequired
+                           verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    if (fit.width < 1.0 || fit.height < 1.0) {
+        fit = [self sizeThatFits:CGSizeMake(maxWidth, CGFLOAT_MAX)];
+    }
+    fit.width = MIN(maxWidth, MAX(fit.width, 80.0));
+    fit.height = MAX(fit.height, 28.0);
+    return fit;
+}
+
+- (void)handleLookupTap:(UITapGestureRecognizer *)gr {
+    @try {
+        if (gr.state == UIGestureRecognizerStateRecognized) {
+            YZHPresentSubtitleLookup(self);
+        }
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
 @end
 
-#pragma mark - Per-CaptionViewController Coordinator
+#pragma mark - Caption Overlay Coordinator
 
 static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
 
 @interface YZHCaptionCoordinator : NSObject
 @property (nonatomic, weak) UIViewController *captionVC;
-@property (nonatomic, weak) id lastCaptionsObj;
-@property (nonatomic, strong) NSArray<YZHCue *> *sortedCues;
-@property (nonatomic, assign) NSUInteger pretranslateCursor;
+@property (nonatomic, weak) UIView *scannedCaptionView;
 @property (nonatomic, copy) NSString *activeEnglish;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, weak) YZHSubtitlePillView *pillView;
-- (instancetype)initWithCaptionVC:(UIViewController *)vc;
+- (instancetype)initWithCaptionVC:(UIViewController * _Nullable)vc captionView:(UIView * _Nullable)captionView;
 - (void)ensureOverlayAttached;
-- (void)refreshNow;
+- (void)tick;
 @end
 
 @implementation YZHCaptionCoordinator
 
-- (instancetype)initWithCaptionVC:(UIViewController *)vc {
+- (instancetype)initWithCaptionVC:(UIViewController *)vc captionView:(UIView *)captionView {
     self = [super init];
     if (self) {
         _captionVC = vc;
-        _sortedCues = @[];
+        _scannedCaptionView = captionView;
         __weak typeof(self) weakSelf = self;
         _pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer * _Nonnull timer) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.captionVC) {
+            if (!strongSelf) {
                 [timer invalidate];
                 return;
             }
@@ -616,241 +692,550 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
     [_pollTimer invalidate];
 }
 
-- (nullable UIView *)targetCaptionView {
-    UIViewController *vc = _captionVC;
-    if (!vc) return nil;
-    if ([vc respondsToSelector:@selector(captionView)]) {
-        UIView *cv = [(id<YZH_YTCaptionViewController>)vc captionView];
-        if ([cv isKindOfClass:[UIView class]]) return cv;
+- (nullable UIView *)findCaptionViewInTree:(UIView *)root {
+    if (!root) return nil;
+    NSMutableArray<UIView *> *found = [NSMutableArray array];
+    YZHCollectCaptionViews(root, found);
+    for (UIView *view in found) {
+        if (!view.hidden && view.bounds.size.width > 8.0) return view;
     }
-    return vc.isViewLoaded ? vc.view : nil;
+    return found.firstObject;
+}
+
+- (nullable UIView *)targetCaptionView {
+    @try {
+        UIView *scanned = _scannedCaptionView;
+        if (scanned && scanned.window && !scanned.hidden) return scanned;
+
+        UIViewController *vc = _captionVC;
+        if (vc && vc.isViewLoaded && vc.view) {
+            UIView *nested = [self findCaptionViewInTree:vc.view];
+            return nested ?: vc.view;
+        }
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+    return nil;
+}
+
+- (nullable UIView *)targetHostView {
+    @try {
+        UIViewController *vc = _captionVC;
+        if (vc && vc.isViewLoaded && vc.view) return vc.view;
+
+        UIView *captionView = [self targetCaptionView];
+        if (captionView.superview) return captionView.superview;
+        return captionView;
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+- (void)layoutPill:(YZHSubtitlePillView *)pill inHost:(UIView *)host {
+    if (!pill || !host) return;
+    CGFloat maxW = MAX(80.0, host.bounds.size.width * 0.90);
+    CGSize fit = [pill preferredSizeForMaxWidth:maxW];
+    CGFloat x = (host.bounds.size.width - fit.width) / 2.0;
+    CGFloat y = host.bounds.size.height - fit.height - 18.0;
+    if (y < 8.0) y = 8.0;
+    pill.frame = CGRectMake(x, y, fit.width, fit.height);
 }
 
 - (void)ensureOverlayAttached {
-    UIView *cv = [self targetCaptionView];
-    if (!cv) return;
-    YZHSubtitlePillView *pill = _pillView;
-    if (!pill || pill.superview != cv) {
-        UIView *existing = [cv viewWithTag:kYZHOverlayTag];
-        if ([existing isKindOfClass:[YZHSubtitlePillView class]]) {
-            pill = (YZHSubtitlePillView *)existing;
-        } else {
-            pill = [[YZHSubtitlePillView alloc] initWithFrame:CGRectZero];
-            pill.translatesAutoresizingMaskIntoConstraints = NO;
-            [cv addSubview:pill];
-            [NSLayoutConstraint activateConstraints:@[
-                [pill.centerXAnchor constraintEqualToAnchor:cv.centerXAnchor],
-                [pill.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-18.0],
-                [pill.widthAnchor constraintLessThanOrEqualToAnchor:cv.widthAnchor multiplier:0.90]
-            ]];
-        }
-        _pillView = pill;
-    }
-    [cv bringSubviewToFront:pill];
-}
-
-- (void)setNativeSubviewsHidden:(BOOL)hidden inCaptionView:(UIView *)cv {
-    for (UIView *sub in cv.subviews) {
-        if (sub.tag == kYZHOverlayTag) continue;
-        sub.alpha = hidden ? 0.0 : 1.0;
-    }
-}
-
-- (void)inspectFormat3CaptionsIfChanged {
-    UIViewController *vc = _captionVC;
-    if (!vc) return;
-    id currentCaptions = nil;
+    UIView *host = [self targetHostView];
+    if (!host) return;
     @try {
-        currentCaptions = [vc valueForKey:@"_currentCaptions"];
+        YZHSubtitlePillView *pill = _pillView;
+        if (!pill || pill.superview != host) {
+            UIView *existing = [host viewWithTag:kYZHOverlayTag];
+            if ([existing isKindOfClass:[YZHSubtitlePillView class]]) {
+                pill = (YZHSubtitlePillView *)existing;
+            } else {
+                pill = [[YZHSubtitlePillView alloc] initWithFrame:CGRectZero];
+                host.userInteractionEnabled = YES;
+                [host addSubview:pill];
+            }
+            _pillView = pill;
+        }
+        [self layoutPill:pill inHost:host];
+        [host bringSubviewToFront:pill];
     } @catch (__unused NSException *e) {
         return;
     }
-    if (!currentCaptions || currentCaptions == _lastCaptionsObj) return;
-    _lastCaptionsObj = currentCaptions;
-    _pretranslateCursor = 0;
-
-    if (![currentCaptions respondsToSelector:@selector(captions)]) return;
-    id<YZH_YTIntervalTree> tree = [(id<YZH_MLFormat3Captions>)currentCaptions captions];
-    if (!tree || ![tree respondsToSelector:@selector(enumerateAllIntervalsWithBlock:)]) return;
-
-    NSMutableArray<YZHCue *> *cues = [NSMutableArray array];
-    os_unfair_lock_lock(&gSegmentMapLock);
-    if (!gSegmentToCueMap) {
-        gSegmentToCueMap = [NSMapTable weakToStrongObjectsMapTable];
-    }
-    os_unfair_lock_unlock(&gSegmentMapLock);
-
-    [tree enumerateAllIntervalsWithBlock:^(id interval) {
-        if (![interval respondsToSelector:@selector(segments)]) return;
-        NSArray *segments = [(id<YZH_MLCaption>)interval segments];
-        if (![segments isKindOfClass:[NSArray class]] || segments.count == 0) return;
-
-        NSMutableString *joined = [NSMutableString string];
-        for (id seg in segments) {
-            if ([seg respondsToSelector:@selector(text)]) {
-                NSString *t = [(id<YZH_MLCaptionSegment>)seg text];
-                if ([t isKindOfClass:[NSString class]]) {
-                    [joined appendString:t];
-                }
-            }
-        }
-        NSString *norm = YZHNormalizeText(joined);
-        if (norm.length == 0) return;
-
-        YZHCue *cue = [[YZHCue alloc] init];
-        cue.text = norm;
-        if ([interval respondsToSelector:@selector(startTime)]) {
-            cue.startTime = [(id<YZH_MLCaption>)interval startTime];
-        } else if ([interval respondsToSelector:@selector(start)]) {
-            cue.startTime = [(id<YZH_MLCaption>)interval start];
-        }
-        if ([interval respondsToSelector:@selector(endTime)]) {
-            cue.endTime = [(id<YZH_MLCaption>)interval endTime];
-        } else if ([interval respondsToSelector:@selector(stop)]) {
-            cue.endTime = [(id<YZH_MLCaption>)interval stop];
-        }
-        [cues addObject:cue];
-
-        os_unfair_lock_lock(&gSegmentMapLock);
-        for (id seg in segments) {
-            [gSegmentToCueMap setObject:cue forKey:seg];
-        }
-        os_unfair_lock_unlock(&gSegmentMapLock);
-    }];
-
-    [cues sortUsingComparator:^NSComparisonResult(YZHCue *a, YZHCue *b) {
-        if (a.startTime < b.startTime) return NSOrderedAscending;
-        if (a.startTime > b.startTime) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    _sortedCues = [cues copy];
-    [self pretranslateNextChunk];
 }
 
-- (void)pretranslateNextChunk {
-    if (_sortedCues.count == 0 || _pretranslateCursor >= _sortedCues.count) return;
-    NSMutableArray<NSString *> *batch = [NSMutableArray array];
-    NSUInteger end = MIN(_sortedCues.count, _pretranslateCursor + 8);
-    for (NSUInteger i = _pretranslateCursor; i < end; i++) {
-        [batch addObject:_sortedCues[i].text];
-    }
-    _pretranslateCursor = end;
-    [[YZHTranslator shared] pretranslateBatch:batch];
-}
-
-- (nullable NSString *)extractVisibleTextFromView:(UIView *)view {
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    [self collectTextInView:view into:parts];
-    if (parts.count == 0) return nil;
-    return YZHNormalizeText([parts componentsJoinedByString:@" "]);
-}
-
-- (void)collectTextInView:(UIView *)view into:(NSMutableArray<NSString *> *)parts {
-    if (view.tag == kYZHOverlayTag || view.hidden) return;
-    if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *lbl = (UILabel *)view;
-        NSString *t = lbl.text ?: lbl.attributedText.string;
-        if (t.length > 0) [parts addObject:t];
-    } else if ([view isKindOfClass:[UITextView class]]) {
-        UITextView *tv = (UITextView *)view;
-        NSString *t = tv.text ?: tv.attributedText.string;
-        if (t.length > 0) [parts addObject:t];
-    }
-    for (CALayer *sublayer in view.layer.sublayers) {
-        if ([sublayer isKindOfClass:[CATextLayer class]] && !sublayer.hidden) {
-            id str = [(CATextLayer *)sublayer string];
-            if ([str isKindOfClass:[NSString class]] && [(NSString *)str length] > 0) {
-                [parts addObject:(NSString *)str];
-            } else if ([str isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)str length] > 0) {
-                [parts addObject:[(NSAttributedString *)str string]];
-            }
+- (void)setNativeCaptionHidden:(BOOL)hidden {
+    UIView *cv = [self targetCaptionView];
+    if (!cv) return;
+    @try {
+        for (UIView *sub in cv.subviews) {
+            if (sub.tag == kYZHOverlayTag) continue;
+            sub.alpha = hidden ? 0.0 : 1.0;
         }
-    }
-    for (UIView *sub in view.subviews) {
-        [self collectTextInView:sub into:parts];
+    } @catch (__unused NSException *e) {
+        return;
     }
 }
 
 - (void)tick {
-    UIView *cv = [self targetCaptionView];
-    if (!cv || !cv.window || cv.hidden) return;
+    @try {
+        UIView *cv = [self targetCaptionView];
+        UIView *host = [self targetHostView];
+        if (!cv || !host || !host.window || cv.hidden) {
+            YZHSetDiagnostics(NO, gYZHLastDetectedCaption);
+            return;
+        }
 
-    [self ensureOverlayAttached];
+        YZHSetDiagnostics(YES, gYZHLastDetectedCaption);
+        [self ensureOverlayAttached];
 
-    if (![YZHConfig shared].enabled) {
-        _pillView.hidden = YES;
-        [self setNativeSubviewsHidden:NO inCaptionView:cv];
-        return;
-    }
+        if (![YZHConfig shared].enabled) {
+            _pillView.hidden = YES;
+            [self setNativeCaptionHidden:NO];
+            return;
+        }
 
-    [self inspectFormat3CaptionsIfChanged];
+        NSString *detected = YZHExtractVisibleTextFromView(cv);
+        if (detected.length > 0) {
+            YZHSetDiagnostics(YES, detected);
+        }
 
-    // Source 1: Subview text scan (UILabel / UITextView / CATextLayer)
-    NSString *detected = [self extractVisibleTextFromView:cv];
+        if (detected.length == 0 || YZHIsPredominantlyChinese(detected)) {
+            _activeEnglish = nil;
+            _pillView.hidden = YES;
+            [self setNativeCaptionHidden:NO];
+            return;
+        }
 
-    // Source 2: Recent MLCaptionSegment read (handles CoreText drawRect renderers)
-    if (detected.length == 0) {
-        os_unfair_lock_lock(&gSegmentMapLock);
-        YZHCue *cue = gLastRenderedCue;
-        CFAbsoluteTime age = CFAbsoluteTimeGetCurrent() - gLastRenderedTime;
-        os_unfair_lock_unlock(&gSegmentMapLock);
+        if ([detected isEqualToString:_activeEnglish] && !_pillView.hidden) {
+            [self layoutPill:_pillView inHost:host];
+            return;
+        }
 
-        if (cue && cue.text.length > 0) {
-            CGFloat maxHold = 4.5;
-            if (cue.endTime > cue.startTime) {
-                CGFloat dur = cue.endTime - cue.startTime;
-                maxHold = MIN(8.0, MAX(2.2, dur + 0.6));
+        _activeEnglish = [detected copy];
+        NSString *cached = [[YZHTranslator shared] cachedTranslationForText:detected];
+        if (cached.length > 0) {
+            [_pillView updateWithChinese:cached english:detected];
+            [self layoutPill:_pillView inHost:host];
+            [self setNativeCaptionHidden:YES];
+            return;
+        }
+
+        __weak typeof(self) weakSelf = self;
+        NSString *requested = [detected copy];
+        [[YZHTranslator shared] translateText:requested completion:^(NSString * _Nullable translated) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || ![strongSelf.activeEnglish isEqualToString:requested]) return;
+            if (![YZHConfig shared].enabled) return;
+            UIView *curHost = [strongSelf targetHostView];
+            if (!curHost) return;
+            if (translated.length > 0) {
+                [strongSelf ensureOverlayAttached];
+                [strongSelf.pillView updateWithChinese:translated english:requested];
+                [strongSelf layoutPill:strongSelf.pillView inHost:curHost];
+                [strongSelf setNativeCaptionHidden:YES];
             }
-            if (age <= maxHold) {
-                detected = cue.text;
-            }
-        }
-    }
-
-    if (detected.length == 0 || YZHIsPredominantlyChinese(detected)) {
-        _activeEnglish = nil;
-        _pillView.hidden = YES;
-        [self setNativeSubviewsHidden:NO inCaptionView:cv];
+        }];
+    } @catch (__unused NSException *e) {
         return;
     }
-
-    if ([detected isEqualToString:_activeEnglish] && !_pillView.hidden) {
-        // Keep pre-translating upcoming cues gently
-        if (_pretranslateCursor < _sortedCues.count) {
-            [self pretranslateNextChunk];
-        }
-        return;
-    }
-
-    _activeEnglish = [detected copy];
-    NSString *cached = [[YZHTranslator shared] cachedTranslationForText:detected];
-    if (cached.length > 0) {
-        [_pillView updateWithChinese:cached english:detected];
-        [self setNativeSubviewsHidden:YES inCaptionView:cv];
-        return;
-    }
-
-    // Show English cleanly until translation arrives (~200-400ms), then swap in Chinese
-    __weak typeof(self) weakSelf = self;
-    NSString *requested = [detected copy];
-    [[YZHTranslator shared] translateText:requested completion:^(NSString * _Nullable translated) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || ![strongSelf.activeEnglish isEqualToString:requested]) return;
-        UIView *curCV = [strongSelf targetCaptionView];
-        if (!curCV || ![YZHConfig shared].enabled) return;
-        if (translated.length > 0) {
-            [strongSelf.pillView updateWithChinese:translated english:requested];
-            [strongSelf setNativeSubviewsHidden:YES inCaptionView:curCV];
-        }
-    }];
-}
-
-- (void)refreshNow {
-    _activeEnglish = nil;
-    [self tick];
 }
 
 @end
+
+#pragma mark - Window Scan Fallback
+
+static void YZHCollectCaptionViews(UIView *view, NSMutableArray<UIView *> *out) {
+    if (!view) return;
+    @try {
+        NSString *name = NSStringFromClass(view.class);
+        if ([name containsString:@"CaptionView"] && view.tag != kYZHOverlayTag) {
+            [out addObject:view];
+        }
+        for (UIView *sub in view.subviews) {
+            YZHCollectCaptionViews(sub, out);
+        }
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+@interface YZHCaptionScanner : NSObject
++ (instancetype)shared;
+- (void)start;
+- (void)scanNow;
+@end
+
+@implementation YZHCaptionScanner {
+    NSTimer *_timer;
+    YZHCaptionCoordinator *_fallbackCoordinator;
+}
+
++ (instancetype)shared {
+    static YZHCaptionScanner *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[YZHCaptionScanner alloc] init];
+    });
+    return instance;
+}
+
+- (void)start {
+    if (_timer) return;
+    __weak typeof(self) weakSelf = self;
+    _timer = [NSTimer scheduledTimerWithTimeInterval:0.40 repeats:YES block:^(__unused NSTimer *timer) {
+        [weakSelf scanNow];
+    }];
+}
+
+- (void)scanNow {
+    @try {
+        NSMutableArray<UIView *> *found = [NSMutableArray array];
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                YZHCollectCaptionViews(window, found);
+            }
+        }
+
+        UIView *best = nil;
+        for (UIView *view in found) {
+            if (view.window && !view.hidden && view.alpha > 0.01 && view.bounds.size.width > 8.0) {
+                best = view;
+                break;
+            }
+        }
+
+        if (!best) {
+            YZHSetDiagnostics(NO, gYZHLastDetectedCaption);
+            return;
+        }
+
+        YZHSetDiagnostics(YES, gYZHLastDetectedCaption);
+        if (!_fallbackCoordinator) {
+            _fallbackCoordinator = [[YZHCaptionCoordinator alloc] initWithCaptionVC:nil captionView:best];
+        } else {
+            _fallbackCoordinator.scannedCaptionView = best;
+        }
+        [_fallbackCoordinator tick];
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+@end
+
+#pragma mark - Vocabulary Book + Tap-to-Lookup
+
+static NSString * const kYZHVocabBookKey = @"YZH_VocabBook";
+
+static UIViewController *YZHTopViewController(void);
+
+static void YZHPresentAlertController(UIAlertController *ac) {
+    @try {
+        UIViewController *top = YZHTopViewController();
+        if (!top || !ac) return;
+        if (ac.popoverPresentationController) {
+            UIView *source = top.view ?: ac.view;
+            ac.popoverPresentationController.sourceView = source;
+            ac.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(source.bounds), CGRectGetMidY(source.bounds), 1.0, 1.0);
+            ac.popoverPresentationController.permittedArrowDirections = 0;
+        }
+        [top presentViewController:ac animated:YES completion:nil];
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+static NSArray<NSDictionary *> *YZHVocabEntries(void) {
+    NSArray *raw = [[NSUserDefaults standardUserDefaults] arrayForKey:kYZHVocabBookKey];
+    if (![raw isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    for (id item in raw) {
+        if ([item isKindOfClass:[NSDictionary class]]) [out addObject:item];
+    }
+    return out;
+}
+
+static void YZHSaveVocabEntries(NSArray<NSDictionary *> *entries) {
+    [[NSUserDefaults standardUserDefaults] setObject:entries ?: @[] forKey:kYZHVocabBookKey];
+}
+
+static void YZHAddVocabEntry(NSDictionary *entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) return;
+    NSMutableArray *all = [YZHVocabEntries() mutableCopy];
+    [all insertObject:entry atIndex:0];
+    YZHSaveVocabEntries(all);
+}
+
+static NSArray<NSString *> *YZHUniqueEnglishWords(NSString *sentence) {
+    if (sentence.length == 0) return @[];
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSCharacterSet *letters = [NSCharacterSet letterCharacterSet];
+    NSMutableString *current = [NSMutableString string];
+    void (^flush)(void) = ^{
+        if (current.length >= 2) {
+            NSString *word = [current.lowercaseString copy];
+            if (![seen containsObject:word]) {
+                [seen addObject:word];
+                [words addObject:word];
+            }
+        }
+        [current setString:@""];
+    };
+    for (NSUInteger i = 0; i < sentence.length; i++) {
+        unichar c = [sentence characterAtIndex:i];
+        if ([letters characterIsMember:c]) {
+            [current appendFormat:@"%C", c];
+        } else {
+            flush();
+            if (words.count >= 12) break;
+        }
+    }
+    if (words.count < 12) flush();
+    if (words.count > 12) {
+        return [words subarrayWithRange:NSMakeRange(0, 12)];
+    }
+    return words;
+}
+
+static NSString *YZHExportVocabText(void) {
+    NSMutableString *out = [NSMutableString string];
+    for (NSDictionary *entry in YZHVocabEntries()) {
+        NSString *word = [entry[@"word"] isKindOfClass:[NSString class]] ? entry[@"word"] : @"";
+        NSString *phonetic = [entry[@"phonetic"] isKindOfClass:[NSString class]] ? entry[@"phonetic"] : @"";
+        NSString *zh = [entry[@"zh"] isKindOfClass:[NSString class]] ? entry[@"zh"] : @"";
+        NSString *enDef = [entry[@"enDef"] isKindOfClass:[NSString class]] ? entry[@"enDef"] : @"";
+        NSString *sentenceEn = [entry[@"sentenceEn"] isKindOfClass:[NSString class]] ? entry[@"sentenceEn"] : @"";
+        NSString *sentenceZh = [entry[@"sentenceZh"] isKindOfClass:[NSString class]] ? entry[@"sentenceZh"] : @"";
+        [out appendFormat:@"%@ %@\n%@\n%@\nEN: %@\nZH: %@\n\n", word, phonetic, zh, enDef, sentenceEn, sentenceZh];
+    }
+    return out;
+}
+
+@interface YZHVocabBookController : UITableViewController
+@end
+
+@implementation YZHVocabBookController {
+    NSMutableArray<NSDictionary *> *_entries;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"我的生词本";
+    _entries = [YZHVocabEntries() mutableCopy];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeBook)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"复制全部导出" style:UIBarButtonItemStylePlain target:self action:@selector(copyAll)];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 88.0;
+}
+
+- (void)closeBook {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)copyAll {
+    @try {
+        [UIPasteboard generalPasteboard].string = YZHExportVocabText();
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"已复制全部生词"
+                                                                    message:@"生词本内容已复制到剪贴板，可直接粘贴导出。"
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)_entries.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"vocab"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"vocab"];
+        cell.textLabel.numberOfLines = 0;
+        cell.detailTextLabel.numberOfLines = 0;
+    }
+    NSDictionary *entry = _entries[(NSUInteger)indexPath.row];
+    NSString *word = [entry[@"word"] isKindOfClass:[NSString class]] ? entry[@"word"] : @"";
+    NSString *phonetic = [entry[@"phonetic"] isKindOfClass:[NSString class]] ? entry[@"phonetic"] : @"";
+    NSString *zh = [entry[@"zh"] isKindOfClass:[NSString class]] ? entry[@"zh"] : @"";
+    NSString *sentenceEn = [entry[@"sentenceEn"] isKindOfClass:[NSString class]] ? entry[@"sentenceEn"] : @"";
+    cell.textLabel.text = phonetic.length > 0 ? [NSString stringWithFormat:@"%@  %@", word, phonetic] : word;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@", zh, sentenceEn];
+    return cell;
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    return YES;
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (editingStyle != UITableViewCellEditingStyleDelete) return;
+    if (indexPath.row < 0 || (NSUInteger)indexPath.row >= _entries.count) return;
+    [_entries removeObjectAtIndex:(NSUInteger)indexPath.row];
+    YZHSaveVocabEntries(_entries);
+    [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+}
+
+@end
+
+static void YZHShowVocabBook(void) {
+    @try {
+        UIViewController *top = YZHTopViewController();
+        if (!top) return;
+        YZHVocabBookController *book = [[YZHVocabBookController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:book];
+        nav.modalPresentationStyle = UIModalPresentationFormSheet;
+        [top presentViewController:nav animated:YES completion:nil];
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+static NSString *YZHParseDictionaryPhonetic(id json) {
+    if (![json isKindOfClass:[NSArray class]] || [(NSArray *)json count] == 0) return @"";
+    NSDictionary *first = [(NSArray *)json firstObject];
+    if (![first isKindOfClass:[NSDictionary class]]) return @"";
+    if ([first[@"phonetic"] isKindOfClass:[NSString class]] && [first[@"phonetic"] length] > 0) {
+        return first[@"phonetic"];
+    }
+    NSArray *phonetics = first[@"phonetics"];
+    if ([phonetics isKindOfClass:[NSArray class]]) {
+        for (id item in phonetics) {
+            if ([item isKindOfClass:[NSDictionary class]] && [item[@"text"] isKindOfClass:[NSString class]] && [item[@"text"] length] > 0) {
+                return item[@"text"];
+            }
+        }
+    }
+    return @"";
+}
+
+static NSString *YZHParseDictionaryDefinition(id json) {
+    if (![json isKindOfClass:[NSArray class]] || [(NSArray *)json count] == 0) return @"";
+    NSDictionary *first = [(NSArray *)json firstObject];
+    if (![first isKindOfClass:[NSDictionary class]]) return @"";
+    NSArray *meanings = first[@"meanings"];
+    if (![meanings isKindOfClass:[NSArray class]]) return @"";
+    for (id meaning in meanings) {
+        if (![meaning isKindOfClass:[NSDictionary class]]) continue;
+        NSArray *defs = meaning[@"definitions"];
+        if (![defs isKindOfClass:[NSArray class]] || defs.count == 0) continue;
+        NSDictionary *def = defs[0];
+        if ([def isKindOfClass:[NSDictionary class]] && [def[@"definition"] isKindOfClass:[NSString class]]) {
+            return def[@"definition"];
+        }
+    }
+    return @"";
+}
+
+static void YZHLookupWord(NSString *word, NSString *sentenceEn, NSString *sentenceZh) {
+    @try {
+        UIAlertController *loading = [UIAlertController alertControllerWithTitle:word
+                                                                         message:@"正在查询词典与中文释义…"
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+        YZHPresentAlertController(loading);
+
+        __block NSString *phonetic = @"";
+        __block NSString *enDef = @"";
+        __block NSString *zh = @"";
+        dispatch_group_t group = dispatch_group_create();
+
+        NSString *encoded = [word stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]] ?: word;
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.dictionaryapi.dev/api/v2/entries/en/%@", encoded]];
+        if (url) {
+            dispatch_group_enter(group);
+            [[[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                if (!err && data) {
+                    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    phonetic = YZHParseDictionaryPhonetic(json) ?: @"";
+                    enDef = YZHParseDictionaryDefinition(json) ?: @"";
+                }
+                dispatch_group_leave(group);
+            }] resume];
+        }
+
+        dispatch_group_enter(group);
+        [[YZHTranslator shared] translateText:word completion:^(NSString *translated) {
+            zh = translated ?: @"";
+            dispatch_group_leave(group);
+        }];
+
+        dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+            @try {
+                UIViewController *top = YZHTopViewController();
+                void (^showResult)(void) = ^{
+                    NSMutableString *msg = [NSMutableString string];
+                    if (phonetic.length > 0) [msg appendFormat:@"音标：%@\n", phonetic];
+                    [msg appendFormat:@"中文：%@\n", zh.length > 0 ? zh : @"（暂无）"];
+                    [msg appendFormat:@"英文释义：%@\n\n", enDef.length > 0 ? enDef : @"（暂无）"];
+                    [msg appendFormat:@"原句：%@\n%@", sentenceEn ?: @"", sentenceZh ?: @""];
+
+                    UIAlertController *ac = [UIAlertController alertControllerWithTitle:word
+                                                                                message:msg
+                                                                         preferredStyle:UIAlertControllerStyleAlert];
+                    [ac addAction:[UIAlertAction actionWithTitle:@"保存到生词本" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+                        YZHAddVocabEntry(@{
+                            @"word": word ?: @"",
+                            @"phonetic": phonetic ?: @"",
+                            @"zh": zh ?: @"",
+                            @"enDef": enDef ?: @"",
+                            @"sentenceEn": sentenceEn ?: @"",
+                            @"sentenceZh": sentenceZh ?: @"",
+                            @"savedAt": @([[NSDate date] timeIntervalSince1970])
+                        });
+                    }]];
+                    [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+                    YZHPresentAlertController(ac);
+                };
+
+                if ([top isKindOfClass:[UIAlertController class]]) {
+                    [top dismissViewControllerAnimated:NO completion:showResult];
+                } else {
+                    showResult();
+                }
+            } @catch (__unused NSException *e) {
+                return;
+            }
+        });
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+static void YZHPresentSubtitleLookup(YZHSubtitlePillView *pill) {
+    @try {
+        NSString *sentenceEn = pill.currentEnglish ?: pill.enLabel.text ?: @"";
+        NSString *sentenceZh = pill.currentChinese ?: pill.zhLabel.text ?: @"";
+        NSArray<NSString *> *words = YZHUniqueEnglishWords(sentenceEn);
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"点词查义"
+                                                                    message:sentenceEn.length > 0 ? sentenceEn : @"当前没有可查询的英文字幕"
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        for (NSString *word in words) {
+            [ac addAction:[UIAlertAction actionWithTitle:word style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+                YZHLookupWord(word, sentenceEn, sentenceZh);
+            }]];
+        }
+        [ac addAction:[UIAlertAction actionWithTitle:@"收藏整句到生词本" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            YZHAddVocabEntry(@{
+                @"word": sentenceEn.length > 0 ? sentenceEn : @"（整句）",
+                @"phonetic": @"",
+                @"zh": sentenceZh ?: @"",
+                @"enDef": @"",
+                @"sentenceEn": sentenceEn ?: @"",
+                @"sentenceZh": sentenceZh ?: @"",
+                @"savedAt": @([[NSDate date] timeIntervalSince1970])
+            });
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
+        YZHPresentAlertController(ac);
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
 
 #pragma mark - In-App Settings UI (3-Finger Double-Tap)
 
@@ -900,19 +1285,22 @@ static void YZHShowLLMConfigAlert(UIViewController *presenter) {
         [[YZHTranslator shared] clearCache];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [presenter presentViewController:ac animated:YES completion:nil];
+    YZHPresentAlertController(ac);
 }
 
 static void YZHShowSettingsMenu(void) {
+    @try {
     UIViewController *top = YZHTopViewController();
     if (!top || [top isKindOfClass:[UIAlertController class]]) return;
 
     YZHConfig *cfg = [YZHConfig shared];
-    NSString *status = [NSString stringWithFormat:@"状态：%@ | 模式：%@ | 引擎：%@ | 字号：%.0fpt",
+    NSString *status = [NSString stringWithFormat:@"状态：%@ | 模式：%@ | 引擎：%@ | 字号：%.0fpt\n诊断状态：字幕视图 %@ | 最近字幕：%@",
                         cfg.enabled ? @"已开启" : @"已暂停",
                         cfg.displayMode == 0 ? @"中英双语" : @"纯中文",
                         cfg.engine == 0 ? @"Google 免费翻译" : [NSString stringWithFormat:@"AI (%@)", cfg.llmModel],
-                        cfg.fontSize];
+                        cfg.fontSize,
+                        gYZHCaptionViewFound ? @"已找到" : @"未找到",
+                        YZHTruncate(gYZHLastDetectedCaption, 42)];
 
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"YouTube 中文字幕设置"
                                                                 message:status
@@ -961,6 +1349,13 @@ static void YZHShowSettingsMenu(void) {
         else cfg.fontSize = 16.0;
     }]];
 
+    NSString *vocabTitle = [NSString stringWithFormat:@"我的生词本 (%lu 个词)", (unsigned long)YZHVocabEntries().count];
+    [ac addAction:[UIAlertAction actionWithTitle:vocabTitle
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        YZHShowVocabBook();
+    }]];
+
     [ac addAction:[UIAlertAction actionWithTitle:@"清空翻译缓存"
                                            style:UIAlertActionStyleDestructive
                                          handler:^(__unused UIAlertAction *a) {
@@ -968,7 +1363,10 @@ static void YZHShowSettingsMenu(void) {
     }]];
 
     [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-    [top presentViewController:ac animated:YES completion:nil];
+    YZHPresentAlertController(ac);
+    } @catch (__unused NSException *e) {
+        return;
+    }
 }
 
 @interface YZHGestureHandler : NSObject
@@ -989,31 +1387,39 @@ static void YZHShowSettingsMenu(void) {
 }
 
 - (void)attachToKeyWindow {
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            BOOL already = NO;
-            for (UIGestureRecognizer *gr in w.gestureRecognizers) {
-                if ([gr.name isEqualToString:@"YZHThreeFingerDoubleTap"]) {
-                    already = YES;
-                    break;
+    @try {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                BOOL already = NO;
+                for (UIGestureRecognizer *gr in w.gestureRecognizers) {
+                    if ([gr.name isEqualToString:@"YZHThreeFingerDoubleTap"]) {
+                        already = YES;
+                        break;
+                    }
+                }
+                if (!already) {
+                    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleThreeFingerDoubleTap:)];
+                    tap.numberOfTouchesRequired = 3;
+                    tap.numberOfTapsRequired = 2;
+                    tap.cancelsTouchesInView = NO;
+                    tap.name = @"YZHThreeFingerDoubleTap";
+                    [w addGestureRecognizer:tap];
                 }
             }
-            if (!already) {
-                UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleThreeFingerDoubleTap:)];
-                tap.numberOfTouchesRequired = 3;
-                tap.numberOfTapsRequired = 2;
-                tap.cancelsTouchesInView = NO;
-                tap.name = @"YZHThreeFingerDoubleTap";
-                [w addGestureRecognizer:tap];
-            }
         }
+    } @catch (__unused NSException *e) {
+        return;
     }
 }
 
 - (void)handleThreeFingerDoubleTap:(UITapGestureRecognizer *)gr {
-    if (gr.state == UIGestureRecognizerStateRecognized) {
-        YZHShowSettingsMenu();
+    @try {
+        if (gr.state == UIGestureRecognizerStateRecognized) {
+            YZHShowSettingsMenu();
+        }
+    } @catch (__unused NSException *e) {
+        return;
     }
 }
 
@@ -1026,62 +1432,73 @@ static BOOL YZHSwizzleInstanceMethod(Class cls, SEL origSel, IMP newImp, IMP *ou
     Method m = class_getInstanceMethod(cls, origSel);
     if (!m) return NO;
     IMP oldImp = method_getImplementation(m);
+    if (oldImp == newImp) return NO;
     if (outOrigImp) *outOrigImp = oldImp;
     const char *types = method_getTypeEncoding(m);
     if (class_addMethod(cls, origSel, newImp, types)) {
-        // Method was inherited; newly added override on cls
         return YES;
     }
     method_setImplementation(m, newImp);
     return YES;
 }
 
-// Hook 1: MLCaptionSegment -text
-typedef NSString *(*YZHSegmentTextIMP)(id, SEL);
-static YZHSegmentTextIMP gOrigSegmentTextIMP = NULL;
+typedef void (*YZHViewDidLayoutIMP)(id, SEL);
+static YZHViewDidLayoutIMP gOrigFormat3CaptionVCLayoutIMP = NULL;
+static YZHViewDidLayoutIMP gOrigCaptionVCLayoutIMP = NULL;
 
-static NSString *YZH_MLCaptionSegment_text(id self, SEL _cmd) {
-    NSString *result = gOrigSegmentTextIMP ? gOrigSegmentTextIMP(self, _cmd) : nil;
-    if ([result isKindOfClass:[NSString class]] && result.length > 0) {
-        YZHRecordSegmentRead(self, result);
-    }
-    return result;
+static void YZHScheduleCaptionCoordinator(id vcObject) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            if (![vcObject isKindOfClass:[UIViewController class]]) return;
+            UIViewController *vc = (UIViewController *)vcObject;
+            YZHCaptionCoordinator *coord = objc_getAssociatedObject(vc, kYZHCoordinatorKey);
+            if (!coord) {
+                coord = [[YZHCaptionCoordinator alloc] initWithCaptionVC:vc captionView:nil];
+                objc_setAssociatedObject(vc, kYZHCoordinatorKey, coord, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            [coord ensureOverlayAttached];
+            [coord tick];
+        } @catch (__unused NSException *e) {
+            return;
+        }
+    });
 }
 
-// Hook 2: YTCaptionViewController / YTFormat3CaptionViewController -viewDidLayoutSubviews
-typedef void (*YZHViewDidLayoutIMP)(id, SEL);
-static YZHViewDidLayoutIMP gOrigCaptionVCLayoutIMP = NULL;
+static void YZH_Format3CaptionVC_viewDidLayoutSubviews(id self, SEL _cmd) {
+    if (gOrigFormat3CaptionVCLayoutIMP) {
+        gOrigFormat3CaptionVCLayoutIMP(self, _cmd);
+    }
+    YZHScheduleCaptionCoordinator(self);
+}
 
 static void YZH_CaptionVC_viewDidLayoutSubviews(id self, SEL _cmd) {
     if (gOrigCaptionVCLayoutIMP) {
         gOrigCaptionVCLayoutIMP(self, _cmd);
     }
-    if (![self isKindOfClass:[UIViewController class]]) return;
-    YZHCaptionCoordinator *coord = objc_getAssociatedObject(self, kYZHCoordinatorKey);
-    if (!coord) {
-        coord = [[YZHCaptionCoordinator alloc] initWithCaptionVC:(UIViewController *)self];
-        objc_setAssociatedObject(self, kYZHCoordinatorKey, coord, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    [coord ensureOverlayAttached];
+    YZHScheduleCaptionCoordinator(self);
 }
 
 static void YZHInstallHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        Class segCls = NSClassFromString(@"MLCaptionSegment");
-        if (segCls) {
-            YZHSwizzleInstanceMethod(segCls, @selector(text), (IMP)YZH_MLCaptionSegment_text, (IMP *)&gOrigSegmentTextIMP);
+        Class format3Cls = NSClassFromString(@"YTFormat3CaptionViewController");
+        if (format3Cls) {
+            YZHSwizzleInstanceMethod(format3Cls,
+                                     @selector(viewDidLayoutSubviews),
+                                     (IMP)YZH_Format3CaptionVC_viewDidLayoutSubviews,
+                                     (IMP *)&gOrigFormat3CaptionVCLayoutIMP);
         }
 
-        Class cvcCls = NSClassFromString(@"YTFormat3CaptionViewController");
-        if (!cvcCls) {
-            cvcCls = NSClassFromString(@"YTCaptionViewController");
-        }
-        if (cvcCls) {
-            YZHSwizzleInstanceMethod(cvcCls, @selector(viewDidLayoutSubviews), (IMP)YZH_CaptionVC_viewDidLayoutSubviews, (IMP *)&gOrigCaptionVCLayoutIMP);
+        Class captionCls = NSClassFromString(@"YTCaptionViewController");
+        if (captionCls && captionCls != format3Cls) {
+            YZHSwizzleInstanceMethod(captionCls,
+                                     @selector(viewDidLayoutSubviews),
+                                     (IMP)YZH_CaptionVC_viewDidLayoutSubviews,
+                                     (IMP *)&gOrigCaptionVCLayoutIMP);
         }
 
         [[YZHGestureHandler shared] attachToKeyWindow];
+        [[YZHCaptionScanner shared] start];
     });
 }
 
@@ -1097,6 +1514,9 @@ static void YZHInit(void) {
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
-        [[YZHGestureHandler shared] attachToKeyWindow];
+        @try {
+            [[YZHGestureHandler shared] attachToKeyWindow];
+        } @catch (__unused NSException *e) {
+        }
     }];
 }
