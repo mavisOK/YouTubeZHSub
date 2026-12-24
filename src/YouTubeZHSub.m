@@ -165,6 +165,8 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
 + (instancetype)shared;
 - (nullable NSString *)cachedTranslationForText:(NSString *)text;
 - (void)translateText:(NSString *)text completion:(YZHTranslateCompletion)completion;
+- (void)translateSubtitleText:(NSString *)text completion:(YZHTranslateCompletion)completion;
+- (void)cancelSubtitleRequests;
 - (void)pretranslateBatch:(NSArray<NSString *> *)texts;
 - (void)clearCache;
 @end
@@ -172,6 +174,8 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
 @implementation YZHTranslator {
     NSCache<NSString *, NSString *> *_cache;
     NSMutableDictionary<NSString *, NSMutableArray<YZHTranslateCompletion> *> *_inFlight;
+    NSMutableArray<NSURLSessionDataTask *> *_subtitleTasks;
+    NSMutableSet<NSString *> *_subtitleKeys;
     dispatch_queue_t _syncQueue;
     NSURLSession *_session;
 }
@@ -191,6 +195,8 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
         _cache = [[NSCache alloc] init];
         _cache.countLimit = 4000;
         _inFlight = [NSMutableDictionary dictionary];
+        _subtitleTasks = [NSMutableArray array];
+        _subtitleKeys = [NSMutableSet set];
         _syncQueue = dispatch_queue_create("com.yzhsub.translator.sync", DISPATCH_QUEUE_SERIAL);
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
         cfg.timeoutIntervalForRequest = 10.0;
@@ -220,6 +226,9 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
         }
         NSArray<YZHTranslateCompletion> *callbacks = [self->_inFlight[key] copy];
         [self->_inFlight removeObjectForKey:key];
+        @synchronized (self->_subtitleKeys) {
+            [self->_subtitleKeys removeObject:key];
+        }
         if (callbacks.count > 0) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (YZHTranslateCompletion cb in callbacks) {
@@ -228,6 +237,59 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
             });
         }
     });
+}
+
+- (void)startTask:(NSURLRequest *)request subtitle:(BOOL)subtitle completion:(void (^)(NSData *data, NSURLResponse *resp, NSError *err))completion {
+    NSURLSessionDataTask *task = [_session dataTaskWithRequest:request completionHandler:completion];
+    if (subtitle && task) {
+        @synchronized (self->_subtitleTasks) {
+            [self->_subtitleTasks addObject:task];
+        }
+    }
+    [task resume];
+}
+
+- (BOOL)isSubtitleKey:(NSString *)key {
+    @synchronized (self->_subtitleKeys) {
+        return [self->_subtitleKeys containsObject:key];
+    }
+}
+
+- (void)cancelSubtitleRequests {
+    NSArray<NSURLSessionDataTask *> *tasks = nil;
+    @synchronized (self->_subtitleTasks) {
+        tasks = [self->_subtitleTasks copy];
+        [self->_subtitleTasks removeAllObjects];
+    }
+    for (NSURLSessionDataTask *task in tasks) {
+        [task cancel];
+    }
+    dispatch_async(_syncQueue, ^{
+        NSArray<NSString *> *keys = [self->_subtitleKeys allObjects];
+        @synchronized (self->_subtitleKeys) {
+            [self->_subtitleKeys removeAllObjects];
+        }
+        for (NSString *key in keys) {
+            NSArray<YZHTranslateCompletion> *callbacks = [self->_inFlight[key] copy];
+            [self->_inFlight removeObjectForKey:key];
+            if (callbacks.count == 0) continue;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                for (YZHTranslateCompletion cb in callbacks) {
+                    cb(nil);
+                }
+            });
+        }
+    });
+}
+
+- (void)translateSubtitleText:(NSString *)text completion:(YZHTranslateCompletion)completion {
+    NSString *norm = YZHNormalizeText(text);
+    if (norm.length > 0) {
+        @synchronized (self->_subtitleKeys) {
+            [self->_subtitleKeys addObject:norm];
+        }
+    }
+    [self translateText:text completion:completion];
 }
 
 - (void)translateText:(NSString *)text completion:(YZHTranslateCompletion)completion {
@@ -306,7 +368,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
     }
 
     __weak typeof(self) weakSelf = self;
-    [[_session dataTaskWithRequest:[self translateRequestWithURL:url] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    [self startTask:[self translateRequestWithURL:url] subtitle:[self isSubtitleKey:norm] completion:^(NSData *data, NSURLResponse *resp, NSError *err) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         NSInteger code = [strongSelf statusCodeFromResponse:resp error:err];
@@ -321,7 +383,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
             return;
         }
         [strongSelf requestClients5GoogleForText:norm previousCode:code];
-    }] resume];
+    }];
 }
 
 - (void)requestClients5GoogleForText:(NSString *)norm previousCode:(NSInteger)previousCode {
@@ -333,7 +395,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
     }
 
     __weak typeof(self) weakSelf = self;
-    [[_session dataTaskWithRequest:[self translateRequestWithURL:url] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    [self startTask:[self translateRequestWithURL:url] subtitle:[self isSubtitleKey:norm] completion:^(NSData *data, NSURLResponse *resp, NSError *err) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         NSInteger code = [strongSelf statusCodeFromResponse:resp error:err];
@@ -348,7 +410,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
             return;
         }
         [strongSelf requestMyMemoryForText:norm previousCode:(code > 0 ? code : previousCode)];
-    }] resume];
+    }];
 }
 
 - (void)requestMyMemoryForText:(NSString *)norm previousCode:(NSInteger)previousCode {
@@ -361,7 +423,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
     }
 
     __weak typeof(self) weakSelf = self;
-    [[_session dataTaskWithRequest:[self translateRequestWithURL:url] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    [self startTask:[self translateRequestWithURL:url] subtitle:[self isSubtitleKey:norm] completion:^(NSData *data, NSURLResponse *resp, NSError *err) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         NSInteger code = [strongSelf statusCodeFromResponse:resp error:err];
@@ -378,7 +440,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
             YZHNoteTranslationStatus([NSString stringWithFormat:@"翻译状态: 失败(code=%ld)", (long)report]);
             [strongSelf finishKey:norm result:nil];
         }
-    }] resume];
+    }];
 }
 
 - (nullable NSString *)parseGoogleTranslateJSON:(id)json {
@@ -468,7 +530,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
     [req setValue:[NSString stringWithFormat:@"Bearer %@", cfg.llmAPIKey] forHTTPHeaderField:@"Authorization"];
 
     __weak typeof(self) weakSelf = self;
-    [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    [self startTask:req subtitle:[self isSubtitleKey:norm] completion:^(NSData *data, NSURLResponse *resp, NSError *err) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         NSHTTPURLResponse *http = [resp isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)resp : nil;
@@ -496,7 +558,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
         } else {
             [strongSelf requestGoogleForSingleText:norm];
         }
-    }] resume];
+    }];
 }
 
 - (void)pretranslateBatch:(NSArray<NSString *> *)texts {
@@ -548,7 +610,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
         [req setValue:@"Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)" forHTTPHeaderField:@"User-Agent"];
 
         __weak typeof(self) weakSelf = self;
-        [[self->_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        [self startTask:req subtitle:YES completion:^(NSData *data, NSURLResponse *resp, NSError *err) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             if (err || !data) {
@@ -567,7 +629,7 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
                 // Delimiter mismatch: release inFlight so on-demand single requests handle them cleanly
                 for (NSString *k in todo) [strongSelf finishKey:k result:nil];
             }
-        }] resume];
+        }];
     });
 }
 
@@ -619,12 +681,23 @@ static void YZHRecordSegmentCaption(NSString *copied) {
     os_unfair_lock_unlock(&gYZHSegmentLock);
 }
 
+static CFTimeInterval gYZHSessionStartedAt = 0;
+
+static void YZHClearSegmentCaption(void) {
+    os_unfair_lock_lock(&gYZHSegmentLock);
+    gYZHSegmentCaption = nil;
+    gYZHSegmentCaptionTime = 0;
+    os_unfair_lock_unlock(&gYZHSegmentLock);
+}
+
 static NSString *YZHFreshSegmentCaption(void) {
     os_unfair_lock_lock(&gYZHSegmentLock);
     NSString *text = gYZHSegmentCaption;
-    CFTimeInterval age = CACurrentMediaTime() - gYZHSegmentCaptionTime;
+    CFTimeInterval capturedAt = gYZHSegmentCaptionTime;
     os_unfair_lock_unlock(&gYZHSegmentLock);
+    CFTimeInterval age = CACurrentMediaTime() - capturedAt;
     if (text.length == 0 || age > 6.0) return nil;
+    if (gYZHSessionStartedAt > 0 && capturedAt < gYZHSessionStartedAt) return nil;
     return text;
 }
 
@@ -741,6 +814,7 @@ static const NSInteger kYZHPassthroughTag = 0x595A4850; // 'YZHP'
 @property (nonatomic, copy) NSString *currentEnglish;
 @property (nonatomic, copy) NSString *currentChinese;
 - (void)updateWithChinese:(nullable NSString *)zh english:(nullable NSString *)en;
+- (void)clearAndHide;
 - (CGSize)preferredSizeForMaxWidth:(CGFloat)maxWidth;
 - (void)handleLookupTap:(UITapGestureRecognizer *)gr;
 @end
@@ -792,6 +866,16 @@ static const NSInteger kYZHPassthroughTag = 0x595A4850; // 'YZHP'
         ]];
     }
     return self;
+}
+
+- (void)clearAndHide {
+    self.currentEnglish = @"";
+    self.currentChinese = @"";
+    _zhLabel.text = nil;
+    _enLabel.text = nil;
+    _zhLabel.hidden = YES;
+    _enLabel.hidden = YES;
+    self.hidden = YES;
 }
 
 - (void)updateWithChinese:(nullable NSString *)zh english:(nullable NSString *)en {
@@ -859,6 +943,237 @@ static const NSInteger kYZHPassthroughTag = 0x595A4850; // 'YZHP'
 
 @end
 
+#pragma mark - Playback Session
+
+static uint64_t gYZHSessionEpoch = 1;
+static NSString *gYZHSessionKey = nil;
+static __weak UIView *gYZHActivePlayerView = nil;
+static __weak UIViewController *gYZHActiveCaptionVC = nil;
+static CFTimeInterval gYZHLastCaptionPaintTime = 0;
+static BOOL gYZHShortsActive = NO;
+
+static uint64_t YZHCurrentSessionEpoch(void) {
+    return gYZHSessionEpoch;
+}
+
+static void YZHBumpSessionEpoch(void) {
+    gYZHSessionEpoch += 1;
+    if (gYZHSessionEpoch == 0) gYZHSessionEpoch = 1;
+    gYZHSessionStartedAt = CACurrentMediaTime();
+    gYZHLastCaptionPaintTime = 0;
+    YZHClearSegmentCaption();
+    [[YZHTranslator shared] cancelSubtitleRequests];
+}
+
+static BOOL YZHClassNameLooksLikeShorts(NSString *name) {
+    if (name.length == 0) return NO;
+    return [name containsString:@"Reel"] || [name containsString:@"Shorts"];
+}
+
+static BOOL YZHClassNameLooksLikeMiniplayer(NSString *name) {
+    if (name.length == 0) return NO;
+    return [name containsString:@"Miniplayer"] || [name containsString:@"MiniBar"];
+}
+
+static BOOL YZHViewHasDisallowedAncestor(UIView *view) {
+    UIView *cursor = view;
+    NSInteger depth = 0;
+    while (cursor && depth < 16) {
+        NSString *name = NSStringFromClass(cursor.class);
+        if (YZHClassNameLooksLikeShorts(name) || YZHClassNameLooksLikeMiniplayer(name)) return YES;
+        cursor = cursor.superview;
+        depth++;
+    }
+    UIResponder *responder = view;
+    depth = 0;
+    while (responder && depth < 16) {
+        if ([responder isKindOfClass:[UIViewController class]]) {
+            NSString *name = NSStringFromClass(responder.class);
+            if (YZHClassNameLooksLikeShorts(name) || YZHClassNameLooksLikeMiniplayer(name)) return YES;
+        }
+        responder = responder.nextResponder;
+        depth++;
+    }
+    return NO;
+}
+
+static BOOL YZHPlayerViewIsEligible(UIView *player) {
+    if (!player || !player.window || player.hidden || player.alpha < 0.01) return NO;
+    if (player.bounds.size.width < 260.0 || player.bounds.size.height < 160.0) return NO;
+    if (YZHViewHasDisallowedAncestor(player)) return NO;
+    CGRect onScreen = [player convertRect:player.bounds toView:player.window];
+    CGRect visible = CGRectIntersection(onScreen, player.window.bounds);
+    if (CGRectIsNull(visible) || visible.size.width < 260.0 || visible.size.height < 160.0) return NO;
+    return YES;
+}
+
+static void YZHCollectPlayerViews(UIView *view, NSMutableArray<UIView *> *out) {
+    if (!view) return;
+    @try {
+        NSString *name = NSStringFromClass(view.class);
+        if ([name isEqualToString:@"YTPlayerView"] ||
+            [name isEqualToString:@"YTWatchView"] ||
+            [name isEqualToString:@"YTMainAppVideoPlayerOverlayView"] ||
+            [name isEqualToString:@"YTGLMediaPlayerView"]) {
+            [out addObject:view];
+        }
+        for (UIView *sub in view.subviews) {
+            YZHCollectPlayerViews(sub, out);
+        }
+    } @catch (__unused NSException *e) {
+        return;
+    }
+}
+
+static BOOL YZHVisibleControllerNamed(NSString *className) {
+    Class cls = NSClassFromString(className);
+    if (!cls) return NO;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            NSMutableArray<UIViewController *> *stack = [NSMutableArray array];
+            if (window.rootViewController) [stack addObject:window.rootViewController];
+            while (stack.count > 0) {
+                UIViewController *vc = stack.lastObject;
+                [stack removeLastObject];
+                if ([vc isKindOfClass:cls] && vc.isViewLoaded && vc.view.window && !vc.view.hidden && vc.view.alpha > 0.01) {
+                    return YES;
+                }
+                if (vc.presentedViewController) [stack addObject:vc.presentedViewController];
+                [stack addObjectsFromArray:vc.childViewControllers];
+            }
+        }
+    }
+    return NO;
+}
+
+static UIView *YZHFindActivePlayerView(void) {
+    if (YZHVisibleControllerNamed(@"YTReelWatchRootViewController") ||
+        YZHVisibleControllerNamed(@"YTAppReelWatchRootViewController")) {
+        return nil;
+    }
+    NSMutableArray<UIView *> *found = [NSMutableArray array];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            YZHCollectPlayerViews(window, found);
+        }
+    }
+    UIView *bestPlayer = nil;
+    UIView *bestWatch = nil;
+    CGFloat bestPlayerArea = 0;
+    CGFloat bestWatchArea = 0;
+    for (UIView *player in found) {
+        if (!YZHPlayerViewIsEligible(player)) continue;
+        CGFloat area = player.bounds.size.width * player.bounds.size.height;
+        NSString *name = NSStringFromClass(player.class);
+        if ([name isEqualToString:@"YTWatchView"]) {
+            if (area > bestWatchArea) {
+                bestWatch = player;
+                bestWatchArea = area;
+            }
+        } else if (area > bestPlayerArea) {
+            bestPlayer = player;
+            bestPlayerArea = area;
+        }
+    }
+    return bestPlayer ?: bestWatch;
+}
+
+static NSString *YZHSafeVideoIdentityFromObject(id obj) {
+    if (!obj) return nil;
+    NSArray<NSString *> *names = @[@"videoId", @"currentVideoID", @"videoID"];
+    for (NSString *name in names) {
+        SEL sel = NSSelectorFromString(name);
+        Method m = class_getInstanceMethod(object_getClass(obj), sel);
+        if (!m || method_getNumberOfArguments(m) != 2) continue;
+        const char *types = method_getTypeEncoding(m);
+        if (!types || types[0] != '@') continue;
+        @try {
+            id value = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+            if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
+                return (NSString *)value;
+            }
+        } @catch (__unused NSException *e) {
+            continue;
+        }
+    }
+    return nil;
+}
+
+static NSString *YZHSessionKeyForPlayer(UIView *player) {
+    if (!player) return nil;
+    NSString *videoId = YZHSafeVideoIdentityFromObject(player);
+    UIResponder *responder = player;
+    NSInteger depth = 0;
+    while (!videoId && responder && depth < 12) {
+        if ([responder isKindOfClass:[UIViewController class]]) {
+            videoId = YZHSafeVideoIdentityFromObject(responder);
+        }
+        responder = responder.nextResponder;
+        depth++;
+    }
+    return [NSString stringWithFormat:@"%p|%@", player, videoId ?: @"-"];
+}
+
+static void YZHClearOverlayInView(UIView *view) {
+    if (!view) return;
+    UIView *overlay = [view viewWithTag:kYZHPassthroughTag];
+    if ([overlay isKindOfClass:[YZHPassthroughOverlayView class]]) {
+        YZHSubtitlePillView *pill = ((YZHPassthroughOverlayView *)overlay).pillView;
+        [pill clearAndHide];
+        overlay.hidden = YES;
+        if (overlay.superview == view.window) {
+            [overlay removeFromSuperview];
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (sub.tag == kYZHPassthroughTag) continue;
+        YZHClearOverlayInView(sub);
+    }
+}
+
+static void YZHHideSharedPill(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            YZHClearOverlayInView(window);
+        }
+    }
+}
+
+static void YZHSyncPlaybackSession(void) {
+    BOOL shorts = YZHVisibleControllerNamed(@"YTReelWatchRootViewController") ||
+                  YZHVisibleControllerNamed(@"YTAppReelWatchRootViewController");
+    UIView *player = shorts ? nil : YZHFindActivePlayerView();
+    NSString *key = YZHSessionKeyForPlayer(player);
+    BOOL playerChanged = (player != gYZHActivePlayerView) ||
+                         (key.length == 0 && gYZHSessionKey.length > 0) ||
+                         (key.length > 0 && ![key isEqualToString:gYZHSessionKey ?: @""]);
+    BOOL shortsChanged = (shorts != gYZHShortsActive);
+    if (playerChanged || shortsChanged || (!player && gYZHActivePlayerView)) {
+        YZHBumpSessionEpoch();
+        YZHHideSharedPill();
+        gYZHActivePlayerView = player;
+        gYZHActiveCaptionVC = nil;
+        gYZHSessionKey = [key copy];
+        gYZHShortsActive = shorts;
+    } else {
+        gYZHActivePlayerView = player;
+        gYZHShortsActive = shorts;
+    }
+}
+
+static void YZHSchedulePlaybackSessionSync(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            YZHSyncPlaybackSession();
+        } @catch (__unused NSException *e) {
+            return;
+        }
+    });
+}
+
 #pragma mark - Caption Overlay Coordinator
 
 static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
@@ -910,11 +1225,19 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
 
 - (nullable UIView *)targetCaptionView {
     @try {
+        UIView *player = gYZHActivePlayerView;
+        if (player) {
+            UIView *nested = [self findCaptionViewInTree:player];
+            if (nested) return nested;
+        }
+
         UIView *scanned = _scannedCaptionView;
-        if (scanned && scanned.window && !scanned.hidden) return scanned;
+        if (scanned && scanned.window && !scanned.hidden && player && [scanned isDescendantOfView:player]) {
+            return scanned;
+        }
 
         UIViewController *vc = _captionVC;
-        if (vc && vc.isViewLoaded && vc.view) {
+        if (vc && vc.isViewLoaded && vc.view && player && [vc.view isDescendantOfView:player]) {
             UIView *nested = [self findCaptionViewInTree:vc.view];
             return nested ?: vc.view;
         }
@@ -925,63 +1248,48 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
 }
 
 - (nullable UIView *)targetHostView {
-    @try {
-        UIViewController *vc = _captionVC;
-        if (vc && vc.isViewLoaded && vc.view) return vc.view;
-
-        UIView *captionView = [self targetCaptionView];
-        if (captionView.superview) return captionView.superview;
-        return captionView;
-    } @catch (__unused NSException *e) {
-        return nil;
-    }
+    return gYZHActivePlayerView;
 }
 
 - (BOOL)hostIsPresentable:(UIView *)host {
-    if (!host || host.hidden || !host.window) return NO;
-    if (host.bounds.size.width < 80.0 || host.bounds.size.height < 10.0) return NO;
-    return YES;
+    return YZHPlayerViewIsEligible(host);
 }
 
-- (nullable YZHPassthroughOverlayView *)passthroughOverlayInWindow:(UIWindow *)window {
-    if (!window) return nil;
-    UIView *existing = [window viewWithTag:kYZHPassthroughTag];
+- (nullable YZHPassthroughOverlayView *)passthroughOverlayInPlayer:(UIView *)player {
+    if (!player) return nil;
+    UIView *existing = [player viewWithTag:kYZHPassthroughTag];
     YZHPassthroughOverlayView *overlay = nil;
     if ([existing isKindOfClass:[YZHPassthroughOverlayView class]]) {
         overlay = (YZHPassthroughOverlayView *)existing;
     } else {
-        overlay = [[YZHPassthroughOverlayView alloc] initWithFrame:window.bounds];
+        overlay = [[YZHPassthroughOverlayView alloc] initWithFrame:player.bounds];
         overlay.tag = kYZHPassthroughTag;
         overlay.backgroundColor = [UIColor clearColor];
         overlay.opaque = NO;
         overlay.userInteractionEnabled = YES;
+        overlay.clipsToBounds = YES;
         overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [window addSubview:overlay];
+        [player addSubview:overlay];
     }
-    overlay.frame = window.bounds;
-    UIViewController *root = window.rootViewController;
-    if (root.presentedViewController) {
-        [window insertSubview:overlay atIndex:0];
-    } else {
-        [window bringSubviewToFront:overlay];
-    }
+    overlay.frame = player.bounds;
+    overlay.hidden = NO;
+    [player bringSubviewToFront:overlay];
     return overlay;
 }
 
 - (void)layoutPill:(YZHSubtitlePillView *)pill inHost:(UIView *)host {
     if (!pill || !host || !host.window) return;
-    UIView *overlay = pill.superview ?: host.window;
-    CGRect hostRect = [host convertRect:host.bounds toView:overlay];
-    CGRect bounds = overlay.bounds;
-    CGFloat maxW = MIN(bounds.size.width * 0.90, MAX(280.0, hostRect.size.width * 0.92));
-    maxW = MAX(80.0, MIN(maxW, bounds.size.width - 16.0));
+    UIView *overlay = pill.superview ?: host;
+    CGRect hostRect = overlay.bounds;
+    CGFloat maxW = MIN(hostRect.size.width * 0.90, MAX(280.0, hostRect.size.width * 0.92));
+    maxW = MAX(80.0, MIN(maxW, hostRect.size.width - 16.0));
     CGSize fit = [pill preferredSizeForMaxWidth:maxW];
-    CGFloat x = CGRectGetMidX(hostRect) - fit.width / 2.0;
-    CGFloat y = CGRectGetMaxY(hostRect) - fit.height - 8.0;
+    CGFloat x = (hostRect.size.width - fit.width) / 2.0;
+    CGFloat y = hostRect.size.height - fit.height - 18.0;
     CGFloat minX = 8.0;
-    CGFloat maxX = bounds.size.width - fit.width - 8.0;
+    CGFloat maxX = hostRect.size.width - fit.width - 8.0;
     CGFloat minY = 8.0;
-    CGFloat maxY = bounds.size.height - fit.height - 8.0;
+    CGFloat maxY = hostRect.size.height - fit.height - 8.0;
     if (maxX >= minX) x = MIN(MAX(x, minX), maxX);
     else x = minX;
     if (maxY >= minY) y = MIN(MAX(y, minY), maxY);
@@ -990,13 +1298,14 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
 }
 
 - (void)ensureOverlayAttached {
+    YZHSyncPlaybackSession();
     UIView *host = [self targetHostView];
     if (![self hostIsPresentable:host]) {
-        _pillView.hidden = YES;
+        [_pillView clearAndHide];
         return;
     }
     @try {
-        YZHPassthroughOverlayView *overlay = [self passthroughOverlayInWindow:host.window];
+        YZHPassthroughOverlayView *overlay = [self passthroughOverlayInPlayer:host];
         if (!overlay) return;
         YZHSubtitlePillView *pill = overlay.pillView;
         if (!pill || pill.superview != overlay) {
@@ -1033,27 +1342,45 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
 
 - (void)tick {
     @try {
-        UIView *cv = [self targetCaptionView];
+        YZHSyncPlaybackSession();
+        UIViewController *captionVC = _captionVC;
+        UIView *activePlayer = gYZHActivePlayerView;
+        if (captionVC && activePlayer && captionVC.isViewLoaded && [captionVC.view isDescendantOfView:activePlayer]) {
+            if (gYZHActiveCaptionVC && gYZHActiveCaptionVC != captionVC) {
+                YZHBumpSessionEpoch();
+                YZHHideSharedPill();
+                _activeEnglish = nil;
+            }
+            gYZHActiveCaptionVC = captionVC;
+        }
         UIView *host = [self targetHostView];
-        if (!cv || ![self hostIsPresentable:host]) {
+        UIView *cv = [self targetCaptionView];
+        if (![self hostIsPresentable:host]) {
             YZHSetDiagnostics(NO, gYZHLastDetectedCaption);
-            _pillView.hidden = YES;
+            [_pillView clearAndHide];
             [self setNativeCaptionHidden:NO];
+            _activeEnglish = nil;
             return;
         }
 
-        YZHSetDiagnostics(YES, gYZHLastDetectedCaption);
+        if (gYZHLastCaptionPaintTime > 0 && (CACurrentMediaTime() - gYZHLastCaptionPaintTime) > 7.0 && YZHFreshSegmentCaption().length == 0) {
+            [_pillView clearAndHide];
+            _activeEnglish = nil;
+            [self setNativeCaptionHidden:NO];
+        }
+
+        YZHSetDiagnostics(cv != nil, gYZHLastDetectedCaption);
         [self ensureOverlayAttached];
 
         if (![YZHConfig shared].enabled) {
-            _pillView.hidden = YES;
+            [_pillView clearAndHide];
             gYZHTranslationStatus = @"已暂停";
             [self setNativeCaptionHidden:NO];
             return;
         }
 
         NSString *segmentText = YZHFreshSegmentCaption();
-        NSString *uiText = YZHExtractVisibleTextFromView(cv);
+        NSString *uiText = cv ? YZHExtractVisibleTextFromView(cv) : nil;
         NSString *detected = nil;
         if (segmentText.length > 0) {
             detected = YZHNormalizeText(segmentText);
@@ -1069,14 +1396,19 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
         }
 
         if (detected.length == 0 || YZHIsPredominantlyChinese(detected)) {
+            if (detected.length == 0 && gYZHLastCaptionPaintTime > 0 && (CACurrentMediaTime() - gYZHLastCaptionPaintTime) <= 7.0 && !_pillView.hidden) {
+                [self layoutPill:_pillView inHost:host];
+                return;
+            }
             _activeEnglish = nil;
-            _pillView.hidden = YES;
+            [_pillView clearAndHide];
             gYZHTranslationStatus = detected.length == 0 ? @"等待字幕" : @"已是中文";
             [self setNativeCaptionHidden:NO];
             return;
         }
 
         if ([detected isEqualToString:_activeEnglish] && !_pillView.hidden) {
+            gYZHLastCaptionPaintTime = CACurrentMediaTime();
             [self layoutPill:_pillView inHost:host];
             return;
         }
@@ -1087,6 +1419,7 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
             [_pillView updateWithChinese:cached english:detected];
             [self layoutPill:_pillView inHost:host];
             if (!_pillView.hidden) {
+                gYZHLastCaptionPaintTime = CACurrentMediaTime();
                 gYZHTranslationStatus = @"翻译状态: 成功";
                 [self setNativeCaptionHidden:YES];
             }
@@ -1096,17 +1429,21 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
         gYZHTranslationStatus = @"翻译中";
         __weak typeof(self) weakSelf = self;
         NSString *requested = [detected copy];
-        [[YZHTranslator shared] translateText:requested completion:^(NSString * _Nullable translated) {
+        uint64_t epoch = YZHCurrentSessionEpoch();
+        [[YZHTranslator shared] translateSubtitleText:requested completion:^(NSString * _Nullable translated) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (epoch != YZHCurrentSessionEpoch()) return;
             if (!strongSelf || ![strongSelf.activeEnglish isEqualToString:requested]) return;
             if (![YZHConfig shared].enabled) return;
             UIView *curHost = [strongSelf targetHostView];
             if (![strongSelf hostIsPresentable:curHost]) return;
             if (translated.length > 0) {
                 [strongSelf ensureOverlayAttached];
+                if (epoch != YZHCurrentSessionEpoch()) return;
                 [strongSelf.pillView updateWithChinese:translated english:requested];
                 [strongSelf layoutPill:strongSelf.pillView inHost:curHost];
                 if (!strongSelf.pillView.hidden) {
+                    gYZHLastCaptionPaintTime = CACurrentMediaTime();
                     if (![gYZHTranslationStatus hasPrefix:@"翻译状态:"]) {
                         gYZHTranslationStatus = @"翻译状态: 成功";
                     }
@@ -1178,20 +1515,23 @@ static void YZHCollectCaptionViews(UIView *view, NSMutableArray<UIView *> *out) 
             }
         }
 
+        YZHSyncPlaybackSession();
+        UIView *player = gYZHActivePlayerView;
         UIView *best = nil;
         for (UIView *view in found) {
-            if (view.window && !view.hidden && view.alpha > 0.01 && view.bounds.size.width > 8.0) {
-                best = view;
-                break;
-            }
+            if (!view.window || view.hidden || view.bounds.size.width < 8.0) continue;
+            if (player && ![view isDescendantOfView:player] && view != player) continue;
+            best = view;
+            break;
         }
 
-        if (!best) {
+        if (!player) {
             YZHSetDiagnostics(NO, gYZHLastDetectedCaption);
+            YZHHideSharedPill();
             return;
         }
 
-        YZHSetDiagnostics(YES, gYZHLastDetectedCaption);
+        YZHSetDiagnostics(best != nil, gYZHLastDetectedCaption);
         if (!_fallbackCoordinator) {
             _fallbackCoordinator = [[YZHCaptionCoordinator alloc] initWithCaptionVC:nil captionView:best];
         } else {
@@ -2062,6 +2402,105 @@ static void YZH_CaptionVC_viewDidLayoutSubviews(id self, SEL _cmd) {
     YZHScheduleCaptionCoordinator(self);
 }
 
+typedef void (*YZHPlayerVoidIMP)(id, SEL);
+typedef void (*YZHPlayerRectIMP)(id, SEL, CGRect);
+
+static YZHPlayerVoidIMP gOrigPlayerLayoutIMP[6] = {0};
+static YZHPlayerVoidIMP gOrigPlayerMoveIMP[6] = {0};
+static YZHPlayerVoidIMP gOrigPlayerRemoveIMP[6] = {0};
+static YZHPlayerRectIMP gOrigPlayerFrameIMP[6] = {0};
+static YZHPlayerRectIMP gOrigPlayerBoundsIMP[6] = {0};
+static Class gYZHPlayerHookClasses[6] = {0};
+static NSInteger gYZHPlayerHookCount = 0;
+
+static NSInteger YZHPlayerHookIndex(id obj) {
+    Class cls = object_getClass(obj);
+    for (NSInteger i = 0; i < gYZHPlayerHookCount; i++) {
+        if (cls == gYZHPlayerHookClasses[i]) return i;
+    }
+    for (NSInteger i = 0; i < gYZHPlayerHookCount; i++) {
+        if ([obj isKindOfClass:gYZHPlayerHookClasses[i]]) return i;
+    }
+    return -1;
+}
+
+static void YZH_Player_layoutSubviews(id self, SEL _cmd) {
+    NSInteger idx = YZHPlayerHookIndex(self);
+    if (idx >= 0 && gOrigPlayerLayoutIMP[idx]) gOrigPlayerLayoutIMP[idx](self, _cmd);
+    YZHSchedulePlaybackSessionSync();
+}
+
+static void YZH_Player_didMoveToWindow(id self, SEL _cmd) {
+    NSInteger idx = YZHPlayerHookIndex(self);
+    if (idx >= 0 && gOrigPlayerMoveIMP[idx]) gOrigPlayerMoveIMP[idx](self, _cmd);
+    YZHSchedulePlaybackSessionSync();
+}
+
+static void YZH_Player_removeFromSuperview(id self, SEL _cmd) {
+    NSInteger idx = YZHPlayerHookIndex(self);
+    if (idx >= 0 && gOrigPlayerRemoveIMP[idx]) gOrigPlayerRemoveIMP[idx](self, _cmd);
+    YZHSchedulePlaybackSessionSync();
+}
+
+static void YZH_Player_setFrame(id self, SEL _cmd, CGRect frame) {
+    NSInteger idx = YZHPlayerHookIndex(self);
+    if (idx >= 0 && gOrigPlayerFrameIMP[idx]) gOrigPlayerFrameIMP[idx](self, _cmd, frame);
+    YZHSchedulePlaybackSessionSync();
+}
+
+static void YZH_Player_setBounds(id self, SEL _cmd, CGRect bounds) {
+    NSInteger idx = YZHPlayerHookIndex(self);
+    if (idx >= 0 && gOrigPlayerBoundsIMP[idx]) gOrigPlayerBoundsIMP[idx](self, _cmd, bounds);
+    YZHSchedulePlaybackSessionSync();
+}
+
+static void YZHHookPlayerClass(NSString *className) {
+    Class cls = NSClassFromString(className);
+    if (!cls || gYZHPlayerHookCount >= 6) return;
+    NSInteger idx = gYZHPlayerHookCount;
+    gYZHPlayerHookClasses[idx] = cls;
+    gYZHPlayerHookCount += 1;
+    YZHSwizzleInstanceMethod(cls, @selector(layoutSubviews), (IMP)YZH_Player_layoutSubviews, (IMP *)&gOrigPlayerLayoutIMP[idx]);
+    YZHSwizzleInstanceMethod(cls, @selector(didMoveToWindow), (IMP)YZH_Player_didMoveToWindow, (IMP *)&gOrigPlayerMoveIMP[idx]);
+    YZHSwizzleInstanceMethod(cls, @selector(removeFromSuperview), (IMP)YZH_Player_removeFromSuperview, (IMP *)&gOrigPlayerRemoveIMP[idx]);
+    YZHSwizzleInstanceMethod(cls, @selector(setFrame:), (IMP)YZH_Player_setFrame, (IMP *)&gOrigPlayerFrameIMP[idx]);
+    YZHSwizzleInstanceMethod(cls, @selector(setBounds:), (IMP)YZH_Player_setBounds, (IMP *)&gOrigPlayerBoundsIMP[idx]);
+}
+
+typedef void (*YZHWatchVoidIMP)(id, SEL);
+typedef void (*YZHWatchBoolIMP)(id, SEL, BOOL);
+static YZHWatchBoolIMP gOrigWatchAppearIMP = NULL;
+static YZHWatchBoolIMP gOrigWatchDisappearIMP = NULL;
+static YZHWatchBoolIMP gOrigPlayerVCAppearIMP = NULL;
+static YZHWatchBoolIMP gOrigPlayerVCDisappearIMP = NULL;
+static YZHWatchBoolIMP gOrigReelAppearIMP = NULL;
+static YZHWatchBoolIMP gOrigReelDisappearIMP = NULL;
+
+static void YZH_Watch_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigWatchAppearIMP) gOrigWatchAppearIMP(self, _cmd, animated);
+    YZHSchedulePlaybackSessionSync();
+}
+static void YZH_Watch_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigWatchDisappearIMP) gOrigWatchDisappearIMP(self, _cmd, animated);
+    YZHSchedulePlaybackSessionSync();
+}
+static void YZH_PlayerVC_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigPlayerVCAppearIMP) gOrigPlayerVCAppearIMP(self, _cmd, animated);
+    YZHSchedulePlaybackSessionSync();
+}
+static void YZH_PlayerVC_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigPlayerVCDisappearIMP) gOrigPlayerVCDisappearIMP(self, _cmd, animated);
+    YZHSchedulePlaybackSessionSync();
+}
+static void YZH_Reel_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigReelAppearIMP) gOrigReelAppearIMP(self, _cmd, animated);
+    YZHSchedulePlaybackSessionSync();
+}
+static void YZH_Reel_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
+    if (gOrigReelDisappearIMP) gOrigReelDisappearIMP(self, _cmd, animated);
+    YZHSchedulePlaybackSessionSync();
+}
+
 static void YZHInstallHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -2091,6 +2530,27 @@ static void YZHInstallHooks(void) {
                                      @selector(viewDidLayoutSubviews),
                                      (IMP)YZH_CaptionVC_viewDidLayoutSubviews,
                                      (IMP *)&gOrigCaptionVCLayoutIMP);
+        }
+
+        YZHHookPlayerClass(@"YTPlayerView");
+        YZHHookPlayerClass(@"YTWatchView");
+        YZHHookPlayerClass(@"YTMainAppVideoPlayerOverlayView");
+        YZHHookPlayerClass(@"YTGLMediaPlayerView");
+
+        Class watchCls = NSClassFromString(@"YTWatchViewController");
+        if (watchCls) {
+            YZHSwizzleInstanceMethod(watchCls, @selector(viewDidAppear:), (IMP)YZH_Watch_viewDidAppear, (IMP *)&gOrigWatchAppearIMP);
+            YZHSwizzleInstanceMethod(watchCls, @selector(viewDidDisappear:), (IMP)YZH_Watch_viewDidDisappear, (IMP *)&gOrigWatchDisappearIMP);
+        }
+        Class playerVCCls = NSClassFromString(@"YTPlayerViewController");
+        if (playerVCCls) {
+            YZHSwizzleInstanceMethod(playerVCCls, @selector(viewDidAppear:), (IMP)YZH_PlayerVC_viewDidAppear, (IMP *)&gOrigPlayerVCAppearIMP);
+            YZHSwizzleInstanceMethod(playerVCCls, @selector(viewDidDisappear:), (IMP)YZH_PlayerVC_viewDidDisappear, (IMP *)&gOrigPlayerVCDisappearIMP);
+        }
+        Class reelCls = NSClassFromString(@"YTReelWatchRootViewController");
+        if (reelCls) {
+            YZHSwizzleInstanceMethod(reelCls, @selector(viewDidAppear:), (IMP)YZH_Reel_viewDidAppear, (IMP *)&gOrigReelAppearIMP);
+            YZHSwizzleInstanceMethod(reelCls, @selector(viewDidDisappear:), (IMP)YZH_Reel_viewDidDisappear, (IMP *)&gOrigReelDisappearIMP);
         }
 
         YZHInstallKeychainHooks();
