@@ -67,10 +67,12 @@ jobs:
             -framework UIKit \
             -framework CoreGraphics \
             -framework QuartzCore \
+            -framework Security \
             -lobjc \
             -install_name @rpath/YouTubeZHSub.dylib \
             -o YouTubeZHSub.dylib \
-            src/YouTubeZHSub.m
+            src/YouTubeZHSub.m \
+            src/fishhook.c
 
           file YouTubeZHSub.dylib
           file YouTubeZHSub.dylib | grep -q "Mach-O 64-bit"
@@ -99,6 +101,8 @@ jobs:
           rm -rf /tmp/yzh-stock
           mkdir -p /tmp/yzh-stock
           unzip -q YouTube-raw.ipa -d /tmp/yzh-stock
+          echo "==== Base IPA dylibs ===="
+          unzip -l YouTube-raw.ipa | grep -E '\.dylib$' || true
           echo "==== Base IPA Frameworks / YTKACE payloads ===="
           unzip -l YouTube-raw.ipa | grep -E 'Frameworks/.*\.(dylib|framework)|YTKACE' || true
           echo "==== Base YouTube @rpath loads ===="

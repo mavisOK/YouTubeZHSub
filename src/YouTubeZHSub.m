@@ -11,9 +11,12 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <os/lock.h>
+#import <dlfcn.h>
+#import "fishhook.h"
 
 #pragma mark - Configuration
 
@@ -152,6 +155,8 @@ static NSString *YZHTruncate(NSString *text, NSUInteger maxLen) {
     return [[text substringToIndex:maxLen] stringByAppendingString:@"…"];
 }
 
+static void YZHNoteTranslationStatus(NSString *status);
+
 #pragma mark - Translation Engine (Google Translate Free + OpenAI-Compatible LLM)
 
 typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
@@ -261,37 +266,118 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
     });
 }
 
-- (void)requestGoogleForSingleText:(NSString *)norm {
-    NSCharacterSet *allowed = [NSCharacterSet URLQueryAllowedCharacterSet];
-    NSMutableCharacterSet *strict = [allowed mutableCopy];
+- (NSString *)encodeQuery:(NSString *)norm {
+    NSMutableCharacterSet *strict = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
     [strict removeCharactersInString:@"&+=?#/"];
-    NSString *encoded = [norm stringByAddingPercentEncodingWithAllowedCharacters:strict];
-    if (!encoded) {
-        [self finishKey:norm result:nil];
-        return;
-    }
-    NSString *urlStr = [NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=%@", encoded];
-    NSURL *url = [NSURL URLWithString:urlStr];
-    if (!url) {
-        [self finishKey:norm result:nil];
-        return;
-    }
+    return [norm stringByAddingPercentEncodingWithAllowedCharacters:strict];
+}
 
+- (NSMutableURLRequest *)translateRequestWithURL:(NSURL *)url {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"GET";
     [req setValue:@"Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)" forHTTPHeaderField:@"User-Agent"];
+    return req;
+}
+
+- (NSInteger)statusCodeFromResponse:(NSURLResponse *)resp error:(NSError *)err {
+    if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+        return ((NSHTTPURLResponse *)resp).statusCode;
+    }
+    if (err) return err.code;
+    return -1;
+}
+
+- (void)requestGoogleForSingleText:(NSString *)norm {
+    [self requestPrimaryGoogleForText:norm];
+}
+
+- (void)requestPrimaryGoogleForText:(NSString *)norm {
+    NSString *encoded = [self encodeQuery:norm];
+    if (!encoded) {
+        YZHNoteTranslationStatus(@"翻译状态: 失败(code=encode)");
+        [self finishKey:norm result:nil];
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=%@", encoded]];
+    if (!url) {
+        YZHNoteTranslationStatus(@"翻译状态: 失败(code=url)");
+        [self finishKey:norm result:nil];
+        return;
+    }
 
     __weak typeof(self) weakSelf = self;
-    [[_session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    [[_session dataTaskWithRequest:[self translateRequestWithURL:url] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (err || !data) {
-            [strongSelf finishKey:norm result:nil];
+        NSInteger code = [strongSelf statusCodeFromResponse:resp error:err];
+        NSString *translated = nil;
+        if (!err && data && code >= 200 && code < 300) {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            translated = [strongSelf parseGoogleTranslateJSON:json];
+        }
+        if (translated.length > 0) {
+            YZHNoteTranslationStatus(@"翻译状态: 成功");
+            [strongSelf finishKey:norm result:translated];
             return;
         }
-        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSString *translated = [strongSelf parseGoogleTranslateJSON:json];
-        [strongSelf finishKey:norm result:translated];
+        [strongSelf requestClients5GoogleForText:norm previousCode:code];
+    }] resume];
+}
+
+- (void)requestClients5GoogleForText:(NSString *)norm previousCode:(NSInteger)previousCode {
+    NSString *encoded = [self encodeQuery:norm];
+    NSURL *url = encoded ? [NSURL URLWithString:[NSString stringWithFormat:@"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=zh-CN&q=%@", encoded]] : nil;
+    if (!url) {
+        [self requestMyMemoryForText:norm previousCode:previousCode];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [[_session dataTaskWithRequest:[self translateRequestWithURL:url] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSInteger code = [strongSelf statusCodeFromResponse:resp error:err];
+        NSString *translated = nil;
+        if (!err && data && code >= 200 && code < 300) {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            translated = [strongSelf parseClients5TranslateJSON:json];
+        }
+        if (translated.length > 0) {
+            YZHNoteTranslationStatus(@"翻译状态: 成功");
+            [strongSelf finishKey:norm result:translated];
+            return;
+        }
+        [strongSelf requestMyMemoryForText:norm previousCode:(code > 0 ? code : previousCode)];
+    }] resume];
+}
+
+- (void)requestMyMemoryForText:(NSString *)norm previousCode:(NSInteger)previousCode {
+    NSString *encoded = [self encodeQuery:norm];
+    NSURL *url = encoded ? [NSURL URLWithString:[NSString stringWithFormat:@"https://api.mymemory.translated.net/get?q=%@&langpair=en|zh-CN", encoded]] : nil;
+    if (!url) {
+        YZHNoteTranslationStatus([NSString stringWithFormat:@"翻译状态: 失败(code=%ld)", (long)previousCode]);
+        [self finishKey:norm result:nil];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [[_session dataTaskWithRequest:[self translateRequestWithURL:url] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSInteger code = [strongSelf statusCodeFromResponse:resp error:err];
+        NSString *translated = nil;
+        if (!err && data && code >= 200 && code < 300) {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            translated = [strongSelf parseMyMemoryJSON:json];
+        }
+        if (translated.length > 0) {
+            YZHNoteTranslationStatus(@"翻译状态: 成功");
+            [strongSelf finishKey:norm result:translated];
+        } else {
+            NSInteger report = code > 0 ? code : previousCode;
+            YZHNoteTranslationStatus([NSString stringWithFormat:@"翻译状态: 失败(code=%ld)", (long)report]);
+            [strongSelf finishKey:norm result:nil];
+        }
     }] resume];
 }
 
@@ -309,6 +395,47 @@ typedef void (^YZHTranslateCompletion)(NSString * _Nullable translated);
         }
     }
     NSString *trimmed = [out stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return trimmed.length > 0 ? trimmed : nil;
+}
+
+- (nullable NSString *)parseClients5TranslateJSON:(id)json {
+    if ([json isKindOfClass:[NSDictionary class]]) {
+        NSArray *sentences = ((NSDictionary *)json)[@"sentences"];
+        if ([sentences isKindOfClass:[NSArray class]]) {
+            NSMutableString *out = [NSMutableString string];
+            for (id item in sentences) {
+                if ([item isKindOfClass:[NSDictionary class]] && [item[@"trans"] isKindOfClass:[NSString class]]) {
+                    [out appendString:item[@"trans"]];
+                }
+            }
+            NSString *trimmed = [out stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length > 0) return trimmed;
+        }
+    }
+    if (![json isKindOfClass:[NSArray class]] || [(NSArray *)json count] == 0) return nil;
+    id first = [(NSArray *)json firstObject];
+    if ([first isKindOfClass:[NSString class]]) {
+        NSString *trimmed = [(NSString *)first stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        return trimmed.length > 0 ? trimmed : nil;
+    }
+    if ([first isKindOfClass:[NSArray class]] && [(NSArray *)first count] > 0) {
+        id piece = [(NSArray *)first firstObject];
+        if ([piece isKindOfClass:[NSString class]]) {
+            NSString *trimmed = [(NSString *)piece stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            return trimmed.length > 0 ? trimmed : nil;
+        }
+    }
+    return [self parseGoogleTranslateJSON:json];
+}
+
+- (nullable NSString *)parseMyMemoryJSON:(id)json {
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *data = ((NSDictionary *)json)[@"responseData"];
+    if (![data isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *translated = data[@"translatedText"];
+    if (![translated isKindOfClass:[NSString class]]) return nil;
+    if ([translated containsString:@"MYMEMORY WARNING"]) return nil;
+    NSString *trimmed = [translated stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     return trimmed.length > 0 ? trimmed : nil;
 }
 
@@ -456,6 +583,17 @@ static NSString *gYZHTranslationStatus = @"空闲";
 static void YZHSetDiagnostics(BOOL found, NSString * _Nullable text) {
     gYZHCaptionViewFound = found;
     if (text.length > 0) gYZHLastDetectedCaption = [text copy];
+}
+
+static void YZHNoteTranslationStatus(NSString *status) {
+    NSString *copied = [status copy] ?: @"空闲";
+    if ([NSThread isMainThread]) {
+        gYZHTranslationStatus = copied;
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gYZHTranslationStatus = copied;
+        });
+    }
 }
 
 static os_unfair_lock gYZHSegmentLock = OS_UNFAIR_LOCK_INIT;
@@ -801,7 +939,7 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
 
 - (BOOL)hostIsPresentable:(UIView *)host {
     if (!host || host.hidden || !host.window) return NO;
-    if (host.bounds.size.height < 120.0) return NO;
+    if (host.bounds.size.width < 80.0 || host.bounds.size.height < 10.0) return NO;
     return YES;
 }
 
@@ -821,19 +959,33 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
         [window addSubview:overlay];
     }
     overlay.frame = window.bounds;
-    [window bringSubviewToFront:overlay];
+    UIViewController *root = window.rootViewController;
+    if (root.presentedViewController) {
+        [window insertSubview:overlay atIndex:0];
+    } else {
+        [window bringSubviewToFront:overlay];
+    }
     return overlay;
 }
 
 - (void)layoutPill:(YZHSubtitlePillView *)pill inHost:(UIView *)host {
     if (!pill || !host || !host.window) return;
     UIView *overlay = pill.superview ?: host.window;
-    CGRect videoRect = [host convertRect:host.bounds toView:overlay];
-    CGFloat maxW = MAX(80.0, videoRect.size.width * 0.90);
+    CGRect hostRect = [host convertRect:host.bounds toView:overlay];
+    CGRect bounds = overlay.bounds;
+    CGFloat maxW = MIN(bounds.size.width * 0.90, MAX(280.0, hostRect.size.width * 0.92));
+    maxW = MAX(80.0, MIN(maxW, bounds.size.width - 16.0));
     CGSize fit = [pill preferredSizeForMaxWidth:maxW];
-    CGFloat x = CGRectGetMinX(videoRect) + (videoRect.size.width - fit.width) / 2.0;
-    CGFloat y = CGRectGetMaxY(videoRect) - fit.height - 18.0;
-    if (y < CGRectGetMinY(videoRect) + 8.0) y = CGRectGetMinY(videoRect) + 8.0;
+    CGFloat x = CGRectGetMidX(hostRect) - fit.width / 2.0;
+    CGFloat y = CGRectGetMaxY(hostRect) - fit.height - 8.0;
+    CGFloat minX = 8.0;
+    CGFloat maxX = bounds.size.width - fit.width - 8.0;
+    CGFloat minY = 8.0;
+    CGFloat maxY = bounds.size.height - fit.height - 8.0;
+    if (maxX >= minX) x = MIN(MAX(x, minX), maxX);
+    else x = minX;
+    if (maxY >= minY) y = MIN(MAX(y, minY), maxY);
+    else y = minY;
     pill.frame = CGRectMake(x, y, fit.width, fit.height);
 }
 
@@ -935,7 +1087,7 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
             [_pillView updateWithChinese:cached english:detected];
             [self layoutPill:_pillView inHost:host];
             if (!_pillView.hidden) {
-                gYZHTranslationStatus = @"已显示";
+                gYZHTranslationStatus = @"翻译状态: 成功";
                 [self setNativeCaptionHidden:YES];
             }
             return;
@@ -955,11 +1107,13 @@ static const void *kYZHCoordinatorKey = &kYZHCoordinatorKey;
                 [strongSelf.pillView updateWithChinese:translated english:requested];
                 [strongSelf layoutPill:strongSelf.pillView inHost:curHost];
                 if (!strongSelf.pillView.hidden) {
-                    gYZHTranslationStatus = @"已显示";
+                    if (![gYZHTranslationStatus hasPrefix:@"翻译状态:"]) {
+                        gYZHTranslationStatus = @"翻译状态: 成功";
+                    }
                     [strongSelf setNativeCaptionHidden:YES];
                 }
-            } else {
-                gYZHTranslationStatus = @"翻译失败";
+            } else if (![gYZHTranslationStatus hasPrefix:@"翻译状态: 失败"]) {
+                gYZHTranslationStatus = @"翻译状态: 失败(code=-1)";
             }
         }];
     } @catch (__unused NSException *e) {
@@ -1158,6 +1312,10 @@ static NSString *YZHExportVocabText(void) {
 }
 
 - (void)closeBook {
+    if (self.navigationController.viewControllers.count > 1) {
+        [self.navigationController popViewControllerAnimated:YES];
+        return;
+    }
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
@@ -1208,19 +1366,6 @@ static NSString *YZHExportVocabText(void) {
 }
 
 @end
-
-static void YZHShowVocabBook(void) {
-    @try {
-        UIViewController *top = YZHTopViewController();
-        if (!top) return;
-        YZHVocabBookController *book = [[YZHVocabBookController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:book];
-        nav.modalPresentationStyle = UIModalPresentationFormSheet;
-        [top presentViewController:nav animated:YES completion:nil];
-    } @catch (__unused NSException *e) {
-        return;
-    }
-}
 
 static NSString *YZHParseDictionaryPhonetic(id json) {
     if (![json isKindOfClass:[NSArray class]] || [(NSArray *)json count] == 0) return @"";
@@ -1385,6 +1530,8 @@ static UIViewController *YZHTopViewController(void) {
     return top;
 }
 
+static BOOL gYZHSettingsOpen = NO;
+
 static void YZHShowLLMConfigAlert(UIViewController *presenter) {
     YZHConfig *cfg = [YZHConfig shared];
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"配置 AI 大模型翻译 (OpenAI 兼容)"
@@ -1412,91 +1559,203 @@ static void YZHShowLLMConfigAlert(UIViewController *presenter) {
         cfg.llmModel = [ac.textFields[2].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         cfg.engine = 1;
         [[YZHTranslator shared] clearCache];
+        if ([presenter isKindOfClass:[UITableViewController class]]) {
+            [((UITableViewController *)presenter).tableView reloadData];
+        }
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    YZHPresentAlertController(ac);
+    if (presenter) {
+        [presenter presentViewController:ac animated:YES completion:nil];
+    } else {
+        YZHPresentAlertController(ac);
+    }
 }
+
+@interface YZHSettingsController : UITableViewController <UIAdaptivePresentationControllerDelegate>
+@end
+
+@implementation YZHSettingsController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"YouTube 中文字幕设置";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭"
+                                                                              style:UIBarButtonItemStyleDone
+                                                                             target:self
+                                                                             action:@selector(closeSettings)];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52.0;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    self.navigationController.presentationController.delegate = self;
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.navigationController.isBeingDismissed) {
+        gYZHSettingsOpen = NO;
+    }
+}
+
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    gYZHSettingsOpen = NO;
+}
+
+- (void)closeSettings {
+    [self dismissViewControllerAnimated:YES completion:^{
+        gYZHSettingsOpen = NO;
+    }];
+}
+
+- (NSString *)statusText {
+    YZHConfig *cfg = [YZHConfig shared];
+    return [NSString stringWithFormat:@"状态：%@ | 模式：%@ | 引擎：%@ | 字号：%.0fpt\n诊断状态：字幕视图 %@ | 来源 %@ | 最近字幕：%@ | %@",
+            cfg.enabled ? @"已开启" : @"已暂停",
+            cfg.displayMode == 0 ? @"中英双语" : @"纯中文",
+            cfg.engine == 0 ? @"Google 免费翻译" : [NSString stringWithFormat:@"AI (%@)", cfg.llmModel],
+            cfg.fontSize,
+            gYZHCaptionViewFound ? @"已找到" : @"未找到",
+            gYZHCaptionSource ?: @"无",
+            YZHTruncate(gYZHLastDetectedCaption, 36),
+            gYZHTranslationStatus ?: @"空闲"];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 1 : 7;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? @"当前状态" : @"选项";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"settings"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"settings"];
+        cell.textLabel.numberOfLines = 0;
+        cell.detailTextLabel.numberOfLines = 0;
+    }
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.detailTextLabel.text = nil;
+    YZHConfig *cfg = [YZHConfig shared];
+
+    if (indexPath.section == 0) {
+        cell.textLabel.text = [self statusText];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+
+    switch (indexPath.row) {
+        case 0:
+            cell.textLabel.text = cfg.enabled ? @"暂停中文字幕翻译" : @"开启中文字幕翻译";
+            break;
+        case 1:
+            cell.textLabel.text = cfg.displayMode == 0 ? @"切换为：纯中文模式" : @"切换为：中英双语模式";
+            break;
+        case 2:
+            cell.textLabel.text = cfg.engine == 0 ? @"切换引擎：自定义 AI 大模型" : @"切换引擎：Google 免费翻译";
+            break;
+        case 3:
+            cell.textLabel.text = @"配置 AI 大模型 API Key";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            break;
+        case 4:
+            cell.textLabel.text = [NSString stringWithFormat:@"调整字号（当前 %.0fpt）", cfg.fontSize];
+            break;
+        case 5:
+            cell.textLabel.text = [NSString stringWithFormat:@"我的生词本 (%lu 个词)", (unsigned long)YZHVocabEntries().count];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            break;
+        default:
+            cell.textLabel.text = @"清空翻译缓存";
+            break;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0) return;
+    YZHConfig *cfg = [YZHConfig shared];
+    switch (indexPath.row) {
+        case 0:
+            cfg.enabled = !cfg.enabled;
+            break;
+        case 1:
+            cfg.displayMode = (cfg.displayMode == 0) ? 1 : 0;
+            break;
+        case 2:
+            if (cfg.engine == 0) {
+                if (cfg.llmAPIKey.length == 0) {
+                    YZHShowLLMConfigAlert(self);
+                    return;
+                }
+                cfg.engine = 1;
+            } else {
+                cfg.engine = 0;
+            }
+            [[YZHTranslator shared] clearCache];
+            break;
+        case 3:
+            YZHShowLLMConfigAlert(self);
+            return;
+        case 4:
+            if (cfg.fontSize < 18.0) cfg.fontSize = 19.0;
+            else if (cfg.fontSize < 22.0) cfg.fontSize = 23.0;
+            else if (cfg.fontSize < 26.0) cfg.fontSize = 27.0;
+            else cfg.fontSize = 16.0;
+            break;
+        case 5: {
+            YZHVocabBookController *book = [[YZHVocabBookController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+            [self.navigationController pushViewController:book animated:YES];
+            return;
+        }
+        default:
+            [[YZHTranslator shared] clearCache];
+            break;
+    }
+    [tableView reloadData];
+}
+
+@end
 
 static void YZHShowSettingsMenu(void) {
     @try {
-    UIViewController *top = YZHTopViewController();
-    if (!top || [top isKindOfClass:[UIAlertController class]]) return;
-
-    YZHConfig *cfg = [YZHConfig shared];
-    NSString *status = [NSString stringWithFormat:@"状态：%@ | 模式：%@ | 引擎：%@ | 字号：%.0fpt\n诊断状态：字幕视图 %@ | 来源 %@ | 最近字幕：%@ | 翻译：%@",
-                        cfg.enabled ? @"已开启" : @"已暂停",
-                        cfg.displayMode == 0 ? @"中英双语" : @"纯中文",
-                        cfg.engine == 0 ? @"Google 免费翻译" : [NSString stringWithFormat:@"AI (%@)", cfg.llmModel],
-                        cfg.fontSize,
-                        gYZHCaptionViewFound ? @"已找到" : @"未找到",
-                        gYZHCaptionSource ?: @"无",
-                        YZHTruncate(gYZHLastDetectedCaption, 36),
-                        gYZHTranslationStatus ?: @"空闲"];
-
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"YouTube 中文字幕设置"
-                                                                message:status
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-
-    [ac addAction:[UIAlertAction actionWithTitle:(cfg.enabled ? @"暂停中文字幕翻译" : @"开启中文字幕翻译")
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(__unused UIAlertAction *a) {
-        cfg.enabled = !cfg.enabled;
-    }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:(cfg.displayMode == 0 ? @"切换为：纯中文模式" : @"切换为：中英双语模式")
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(__unused UIAlertAction *a) {
-        cfg.displayMode = (cfg.displayMode == 0) ? 1 : 0;
-    }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:(cfg.engine == 0 ? @"切换引擎：自定义 AI 大模型" : @"切换引擎：Google 免费翻译")
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(__unused UIAlertAction *a) {
-        if (cfg.engine == 0) {
-            if (cfg.llmAPIKey.length == 0) {
-                YZHShowLLMConfigAlert(top);
-            } else {
-                cfg.engine = 1;
-                [[YZHTranslator shared] clearCache];
+        UIViewController *top = YZHTopViewController();
+        if (!top) return;
+        if (gYZHSettingsOpen) {
+            UIViewController *visible = [top isKindOfClass:[UINavigationController class]] ? ((UINavigationController *)top).visibleViewController : top;
+            if ([top isKindOfClass:[YZHSettingsController class]] ||
+                [visible isKindOfClass:[YZHSettingsController class]] ||
+                [visible isKindOfClass:[YZHVocabBookController class]]) {
+                return;
             }
-        } else {
-            cfg.engine = 0;
-            [[YZHTranslator shared] clearCache];
+            gYZHSettingsOpen = NO;
         }
-    }]];
+        if ([top isKindOfClass:[YZHSettingsController class]] ||
+            [top isKindOfClass:[UINavigationController class] ]) {
+            UIViewController *visible = [top isKindOfClass:[UINavigationController class]] ? ((UINavigationController *)top).visibleViewController : top;
+            if ([visible isKindOfClass:[YZHSettingsController class]] || [visible isKindOfClass:[YZHVocabBookController class]]) {
+                gYZHSettingsOpen = YES;
+                return;
+            }
+        }
+        if ([top isKindOfClass:[UIAlertController class]]) return;
 
-    [ac addAction:[UIAlertAction actionWithTitle:@"配置 AI 大模型 API Key"
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(__unused UIAlertAction *a) {
-        YZHShowLLMConfigAlert(top);
-    }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:@"调整字号 (16 → 19 → 23 → 27pt)"
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(__unused UIAlertAction *a) {
-        if (cfg.fontSize < 18.0) cfg.fontSize = 19.0;
-        else if (cfg.fontSize < 22.0) cfg.fontSize = 23.0;
-        else if (cfg.fontSize < 26.0) cfg.fontSize = 27.0;
-        else cfg.fontSize = 16.0;
-    }]];
-
-    NSString *vocabTitle = [NSString stringWithFormat:@"我的生词本 (%lu 个词)", (unsigned long)YZHVocabEntries().count];
-    [ac addAction:[UIAlertAction actionWithTitle:vocabTitle
-                                           style:UIAlertActionStyleDefault
-                                         handler:^(__unused UIAlertAction *a) {
-        YZHShowVocabBook();
-    }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:@"清空翻译缓存"
-                                           style:UIAlertActionStyleDestructive
-                                         handler:^(__unused UIAlertAction *a) {
-        [[YZHTranslator shared] clearCache];
-    }]];
-
-    [ac addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
-    YZHPresentAlertController(ac);
+        gYZHSettingsOpen = YES;
+        YZHSettingsController *settings = [[YZHSettingsController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:settings];
+        nav.modalPresentationStyle = UIModalPresentationFormSheet;
+        [top presentViewController:nav animated:YES completion:nil];
     } @catch (__unused NSException *e) {
-        return;
+        gYZHSettingsOpen = NO;
     }
 }
 
@@ -1557,6 +1816,181 @@ static void YZHShowSettingsMenu(void) {
 @end
 
 #pragma mark - Dynamic Runtime Swizzling (Zero Substrate Dependency)
+
+#pragma mark - Sideload Keychain Persistence
+
+static OSStatus (*gOrigSecItemAdd)(CFDictionaryRef attributes, CFTypeRef *result) = NULL;
+static OSStatus (*gOrigSecItemCopyMatching)(CFDictionaryRef query, CFTypeRef *result) = NULL;
+static OSStatus (*gOrigSecItemUpdate)(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) = NULL;
+static OSStatus (*gOrigSecItemDelete)(CFDictionaryRef query) = NULL;
+static NSString *gYZHResolvedAccessGroup = nil;
+static BOOL gYZHKeychainHooksInstalled = NO;
+
+static OSStatus YZHCallSecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    if (gOrigSecItemCopyMatching) return gOrigSecItemCopyMatching(query, result);
+    return SecItemCopyMatching(query, result);
+}
+
+static OSStatus YZHCallSecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    if (gOrigSecItemAdd) return gOrigSecItemAdd(attributes, result);
+    return SecItemAdd(attributes, result);
+}
+
+static NSString *YZHResolvedKeychainAccessGroup(void) {
+    if (gYZHResolvedAccessGroup.length > 0) return gYZHResolvedAccessGroup;
+    @try {
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrAccount: @"bundleSeedID",
+            (__bridge id)kSecAttrService: @"YZHSubKeychainProbe",
+            (__bridge id)kSecReturnAttributes: @YES
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = YZHCallSecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecItemNotFound) {
+            status = YZHCallSecItemAdd((__bridge CFDictionaryRef)query, &result);
+        }
+        if (status == errSecSuccess && result) {
+            NSDictionary *attrs = CFBridgingRelease(result);
+            NSString *group = attrs[(__bridge id)kSecAttrAccessGroup];
+            if ([group isKindOfClass:[NSString class]] && group.length > 0) {
+                gYZHResolvedAccessGroup = [group copy];
+            }
+        } else if (result) {
+            CFRelease(result);
+        }
+    } @catch (__unused NSException *e) {
+        return gYZHResolvedAccessGroup;
+    }
+    return gYZHResolvedAccessGroup;
+}
+
+static CFDictionaryRef YZHRewriteKeychainDict(CFDictionaryRef dictionary, BOOL *copied) {
+    if (copied) *copied = NO;
+    if (!dictionary) return dictionary;
+    NSDictionary *dict = (__bridge NSDictionary *)dictionary;
+    id group = dict[(__bridge id)kSecAttrAccessGroup];
+    if (!group) return dictionary;
+
+    NSString *ours = YZHResolvedKeychainAccessGroup();
+    if (ours.length > 0 && [group isKindOfClass:[NSString class]] && [group isEqualToString:ours]) {
+        return dictionary;
+    }
+
+    NSMutableDictionary *mutable = [dict mutableCopy];
+    if (ours.length > 0) {
+        mutable[(__bridge id)kSecAttrAccessGroup] = ours;
+    } else {
+        [mutable removeObjectForKey:(__bridge id)kSecAttrAccessGroup];
+    }
+    if (copied) *copied = YES;
+    return (__bridge_retained CFDictionaryRef)mutable;
+}
+
+static OSStatus YZH_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    BOOL copied = NO;
+    CFDictionaryRef rewritten = YZHRewriteKeychainDict(attributes, &copied);
+    OSStatus status = gOrigSecItemAdd ? gOrigSecItemAdd(rewritten, result) : errSecParam;
+    if (copied) CFRelease(rewritten);
+    return status;
+}
+
+static OSStatus YZH_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    BOOL copied = NO;
+    CFDictionaryRef rewritten = YZHRewriteKeychainDict(query, &copied);
+    OSStatus status = gOrigSecItemCopyMatching ? gOrigSecItemCopyMatching(rewritten, result) : errSecParam;
+    if (copied) CFRelease(rewritten);
+    return status;
+}
+
+static OSStatus YZH_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+    BOOL queryCopied = NO;
+    BOOL attrsCopied = NO;
+    CFDictionaryRef rewrittenQuery = YZHRewriteKeychainDict(query, &queryCopied);
+    CFDictionaryRef rewrittenAttrs = attributesToUpdate ? YZHRewriteKeychainDict(attributesToUpdate, &attrsCopied) : attributesToUpdate;
+    OSStatus status = gOrigSecItemUpdate ? gOrigSecItemUpdate(rewrittenQuery, rewrittenAttrs) : errSecParam;
+    if (queryCopied) CFRelease(rewrittenQuery);
+    if (attrsCopied) CFRelease(rewrittenAttrs);
+    return status;
+}
+
+static OSStatus YZH_SecItemDelete(CFDictionaryRef query) {
+    BOOL copied = NO;
+    CFDictionaryRef rewritten = YZHRewriteKeychainDict(query, &copied);
+    OSStatus status = gOrigSecItemDelete ? gOrigSecItemDelete(rewritten) : errSecParam;
+    if (copied) CFRelease(rewritten);
+    return status;
+}
+
+typedef NSString *(*YZHSSOAccessGroupIMP)(id, SEL);
+static YZHSSOAccessGroupIMP gOrigSSOHelperAccessGroup = NULL;
+static YZHSSOAccessGroupIMP gOrigSSOHelperSharedAccessGroup = NULL;
+static YZHSSOAccessGroupIMP gOrigSSOCoreAccessGroup = NULL;
+static YZHSSOAccessGroupIMP gOrigSSOCoreSharedAccessGroup = NULL;
+
+static NSString *YZHSSOAccessGroupOrOrig(YZHSSOAccessGroupIMP orig, id self, SEL _cmd) {
+    NSString *group = YZHResolvedKeychainAccessGroup();
+    if (group.length > 0) return group;
+    return orig ? orig(self, _cmd) : nil;
+}
+
+static NSString *YZH_SSOHelper_accessGroup(id self, SEL _cmd) {
+    return YZHSSOAccessGroupOrOrig(gOrigSSOHelperAccessGroup, self, _cmd);
+}
+static NSString *YZH_SSOHelper_sharedAccessGroup(id self, SEL _cmd) {
+    return YZHSSOAccessGroupOrOrig(gOrigSSOHelperSharedAccessGroup, self, _cmd);
+}
+static NSString *YZH_SSOCore_accessGroup(id self, SEL _cmd) {
+    return YZHSSOAccessGroupOrOrig(gOrigSSOCoreAccessGroup, self, _cmd);
+}
+static NSString *YZH_SSOCore_sharedAccessGroup(id self, SEL _cmd) {
+    return YZHSSOAccessGroupOrOrig(gOrigSSOCoreSharedAccessGroup, self, _cmd);
+}
+
+static BOOL YZHSwizzleClassMethod(Class cls, SEL sel, IMP newImp, IMP *outOrigImp) {
+    if (!cls) return NO;
+    Method m = class_getClassMethod(cls, sel);
+    if (!m) return NO;
+    IMP oldImp = method_getImplementation(m);
+    if (oldImp == newImp) return NO;
+    if (outOrigImp && !*outOrigImp) *outOrigImp = oldImp;
+    class_replaceMethod(object_getClass(cls), sel, newImp, method_getTypeEncoding(m));
+    return YES;
+}
+
+static void YZHInstallSSOKeychainHooks(void) {
+    Class helper = NSClassFromString(@"SSOKeychainHelper");
+    if (helper) {
+        YZHSwizzleClassMethod(helper, @selector(accessGroup), (IMP)YZH_SSOHelper_accessGroup, (IMP *)&gOrigSSOHelperAccessGroup);
+        YZHSwizzleClassMethod(helper, @selector(sharedAccessGroup), (IMP)YZH_SSOHelper_sharedAccessGroup, (IMP *)&gOrigSSOHelperSharedAccessGroup);
+    }
+    Class core = NSClassFromString(@"SSOKeychainCore");
+    if (core) {
+        YZHSwizzleClassMethod(core, @selector(accessGroup), (IMP)YZH_SSOCore_accessGroup, (IMP *)&gOrigSSOCoreAccessGroup);
+        YZHSwizzleClassMethod(core, @selector(sharedAccessGroup), (IMP)YZH_SSOCore_sharedAccessGroup, (IMP *)&gOrigSSOCoreSharedAccessGroup);
+    }
+}
+
+static void YZHInstallKeychainHooks(void) {
+    if (gYZHKeychainHooksInstalled) {
+        YZHInstallSSOKeychainHooks();
+        return;
+    }
+    gYZHKeychainHooksInstalled = YES;
+    if (!gOrigSecItemAdd) gOrigSecItemAdd = dlsym(RTLD_DEFAULT, "SecItemAdd");
+    if (!gOrigSecItemCopyMatching) gOrigSecItemCopyMatching = dlsym(RTLD_DEFAULT, "SecItemCopyMatching");
+    if (!gOrigSecItemUpdate) gOrigSecItemUpdate = dlsym(RTLD_DEFAULT, "SecItemUpdate");
+    if (!gOrigSecItemDelete) gOrigSecItemDelete = dlsym(RTLD_DEFAULT, "SecItemDelete");
+    struct rebinding rebindings[] = {
+        {"SecItemAdd", (void *)YZH_SecItemAdd, (void **)&gOrigSecItemAdd},
+        {"SecItemCopyMatching", (void *)YZH_SecItemCopyMatching, (void **)&gOrigSecItemCopyMatching},
+        {"SecItemUpdate", (void *)YZH_SecItemUpdate, (void **)&gOrigSecItemUpdate},
+        {"SecItemDelete", (void *)YZH_SecItemDelete, (void **)&gOrigSecItemDelete}
+    };
+    rebind_symbols(rebindings, sizeof(rebindings) / sizeof(rebindings[0]));
+    YZHResolvedKeychainAccessGroup();
+    YZHInstallSSOKeychainHooks();
+}
 
 static BOOL YZHSwizzleInstanceMethod(Class cls, SEL origSel, IMP newImp, IMP *outOrigImp) {
     if (!cls) return NO;
@@ -1659,6 +2093,7 @@ static void YZHInstallHooks(void) {
                                      (IMP *)&gOrigCaptionVCLayoutIMP);
         }
 
+        YZHInstallKeychainHooks();
         [[YZHGestureHandler shared] attachToKeyWindow];
         [[YZHCaptionScanner shared] start];
     });
@@ -1666,11 +2101,13 @@ static void YZHInstallHooks(void) {
 
 __attribute__((constructor))
 static void YZHInit(void) {
+    YZHInstallKeychainHooks();
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
         YZHInstallHooks();
+        YZHInstallSSOKeychainHooks();
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
                                                       object:nil
